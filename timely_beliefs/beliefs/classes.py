@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import csv
+import io
+import logging
 import math
 import operator
 import types
 from datetime import datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Type, Union
+from itertools import islice
+from typing import TYPE_CHECKING, Any, Callable, Literal, Type, Union
 
 from packaging import version
 
@@ -19,28 +23,36 @@ import pytz
 from pandas.core.groupby import DataFrameGroupBy
 from pandas.util._decorators import cache_readonly
 from sqlalchemy import (
+    BigInteger,
     Column,
     DateTime,
     Float,
     ForeignKey,
     Integer,
     Interval,
+    Table,
     and_,
+    cast,
     func,
     select,
+    text,
+    union_all,
 )
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.declarative import declared_attr
 from sqlalchemy.ext.hybrid import hybrid_method, hybrid_property
-from sqlalchemy.orm import Session, backref, declarative_mixin, relationship
+from sqlalchemy.orm import Session, backref, relationship
 from sqlalchemy.orm.util import AliasedClass
 from sqlalchemy.schema import Index
-from sqlalchemy.sql.elements import BinaryExpression
+from sqlalchemy.sql.elements import BinaryExpression, ColumnClause, TextClause
 from sqlalchemy.sql.expression import Selectable
+from sqlalchemy.sql.visitors import iterate
 
 import timely_beliefs.utils as tb_utils
 from timely_beliefs.beliefs import probabilistic_utils
 from timely_beliefs.beliefs import utils as belief_utils
+from timely_beliefs.beliefs.materialized_views import get_most_recent_beliefs_mview
 from timely_beliefs.beliefs.utils import is_pandas_structure, is_tb_structure, meta_repr
 from timely_beliefs.db_base import Base
 from timely_beliefs.sensors import utils as sensor_utils
@@ -48,6 +60,20 @@ from timely_beliefs.sensors.classes import DBSensor, Sensor, SensorDBMixin
 from timely_beliefs.sensors.func_store.knowledge_horizons import ex_ante, ex_post
 from timely_beliefs.sources import utils as source_utils
 from timely_beliefs.sources.classes import BeliefSource, DBBeliefSource
+
+logger = logging.getLogger(__name__)
+
+# Below this many beliefs, a multi-row INSERT is not worth replacing: COPY only starts
+# to pay once the client-side cost of binding one parameter per value dominates.
+COPY_THRESHOLD = 200
+
+# How much CSV to hand the driver at a time. Rendering the whole frame up front would
+# hold a second copy of it in memory, which for a batch of a million beliefs is tens of
+# megabytes that buy nothing.
+_COPY_CHUNK_SIZE = 1 << 20
+
+# What a NULL looks like on the wire. COPY's own text format uses the same marker.
+_COPY_NULL = "\\N"
 
 METADATA = ["sensor", "event_resolution"]
 DatetimeLike = Union[datetime, str, pd.Timestamp]
@@ -58,6 +84,43 @@ JoinTarget = Union[
     AliasedClass,
     types.FunctionType,
 ]
+
+# Columns of the beliefs table that are constant within one (event_start, source_id)
+# group, and can therefore be safely referenced by a custom filter criterion that is
+# applied after (rather than before) the materialized view's MIN(belief_horizon)
+# aggregation, without changing the outcome.
+GROUP_CONSTANT_BELIEFS_COLUMNS = {"sensor_id", "event_start", "source_id"}
+
+
+def _custom_criteria_are_group_constant(
+    criteria: list[BinaryExpression],
+    beliefs_table: Table,
+    allowed_columns: set[str] = GROUP_CONSTANT_BELIEFS_COLUMNS,
+) -> bool:
+    """Return True iff every criterion only references columns that are constant
+    within one (event_start, source_id) group of the beliefs table, so applying
+    the criterion after the mview join yields the same result as applying it
+    before the MIN(belief_horizon) aggregation in the fallback subquery.
+
+    Conservative: any construct we cannot positively introspect (e.g. text()
+    clauses, or bare columns without a known table) counts as not group-constant.
+    """
+    for criterion in criteria:
+        for element in iterate(criterion):
+            if isinstance(element, TextClause):
+                # Cannot introspect literal SQL; assume unsafe.
+                return False
+            if isinstance(element, ColumnClause):
+                if element.table is None:
+                    # E.g. sqlalchemy.column("x") with no known table; assume unsafe.
+                    return False
+                if element.table is beliefs_table:
+                    if element.name not in allowed_columns:
+                        return False
+                # Columns of other tables (e.g. reached via the source_id join)
+                # are constant within a (event_start, source_id) group, so they
+                # are safe regardless of their name.
+    return True
 
 
 class TimedBelief(object):
@@ -176,7 +239,6 @@ class TimedBelief(object):
         return None
 
 
-@declarative_mixin
 class TimedBeliefDBMixin(TimedBelief):
     """
     Mixin class for a table with beliefs.
@@ -202,7 +264,7 @@ class TimedBeliefDBMixin(TimedBelief):
             ),
         )
 
-    event_start = Column(DateTime(timezone=True), primary_key=True, index=True)
+    event_start = Column(DateTime(timezone=True), primary_key=True)
     belief_horizon = Column(Interval(), nullable=False, primary_key=True)
     cumulative_probability = Column(
         Float, nullable=False, primary_key=True, default=0.5
@@ -215,7 +277,6 @@ class TimedBeliefDBMixin(TimedBelief):
             Integer(),
             ForeignKey("sensor.id", ondelete="CASCADE"),
             primary_key=True,
-            index=True,
         )
 
     @declared_attr
@@ -287,10 +348,16 @@ class TimedBeliefDBMixin(TimedBelief):
         beliefs_data_frame = (
             beliefs_data_frame.convert_index_from_belief_time_to_horizon().reset_index()
         )
-        beliefs = [
-            cls(sensor=beliefs_data_frame.sensor, **d)
-            for d in beliefs_data_frame.to_dict("records")
-        ]
+        if not bulk_save_objects:
+            # Only the ORM path below writes these. The bulk path used to build them
+            # too, which cost more than the write it was feeding: the sensor and source
+            # backrefs pull every one of them into the session, so a batch of 29k
+            # beliefs spent seconds in register_object during the flush, for objects
+            # nothing ever reads.
+            beliefs = [
+                cls(sensor=beliefs_data_frame.sensor, **d)
+                for d in beliefs_data_frame.to_dict("records")
+            ]
 
         if expunge_session:
             session.expunge_all()
@@ -316,21 +383,24 @@ class TimedBeliefDBMixin(TimedBelief):
             beliefs_data_frame["sensor_id"] = beliefs_data_frame.sensor.id
             beliefs_data_frame = beliefs_data_frame.drop(columns=["source"])
 
-            smt = insert(cls).values(beliefs_data_frame.to_dict("records"))
+            if _should_copy(session, cls.__table__, beliefs_data_frame):
+                cls._copy_to_session(session, beliefs_data_frame, allow_overwrite)
+            else:
+                smt = insert(cls).values(beliefs_data_frame.to_dict("records"))
 
-            if allow_overwrite:
-                smt = smt.on_conflict_do_update(
-                    index_elements=[
-                        "event_start",
-                        "belief_horizon",
-                        "source_id",
-                        "sensor_id",
-                        "cumulative_probability",
-                    ],
-                    set_=dict(event_value=smt.excluded.event_value),
-                )
+                if allow_overwrite:
+                    smt = smt.on_conflict_do_update(
+                        index_elements=[
+                            "event_start",
+                            "belief_horizon",
+                            "source_id",
+                            "sensor_id",
+                            "cumulative_probability",
+                        ],
+                        set_=dict(event_value=smt.excluded.event_value),
+                    )
 
-            session.execute(smt)
+                session.execute(smt)
 
         else:
             if allow_overwrite:
@@ -343,7 +413,63 @@ class TimedBeliefDBMixin(TimedBelief):
             session.commit()
 
     @classmethod
-    def search_session(  # noqa: C901
+    def _copy_to_session(
+        cls,
+        session: Session,
+        beliefs_data_frame: pd.DataFrame,
+        allow_overwrite: bool,
+    ):
+        """Write beliefs with PostgreSQL's COPY rather than a multi-row INSERT.
+
+        A multi-row ``INSERT ... VALUES`` has to bind one parameter per value, so a
+        frame of tens of thousands of beliefs is compiled into hundreds of thousands of
+        bound parameters before the server sees anything. COPY streams the same rows as
+        text, which is roughly an order of magnitude less work on the client and rather
+        less on the server too.
+
+        Without ``allow_overwrite`` the rows go straight into the table, so a conflict
+        raises just as it would have. With ``allow_overwrite`` they go into a temporary
+        table first, and a single INSERT ... SELECT carries the upsert. Duplicate keys
+        within one call still raise, which is what the multi-row INSERT did as well.
+        """
+        columns = list(beliefs_data_frame.columns)
+        table = cls.__table__
+        quoted = ", ".join(f'"{c}"' for c in columns)
+
+        if allow_overwrite:
+            # A temporary table, because COPY has no ON CONFLICT clause of its own.
+            # Created and dropped per batch: keeping one per connection saves no round
+            # trip (both shapes are four statements) and only avoids some catalog
+            # churn, in exchange for a definition that outlives the transaction on a
+            # pooled connection and goes stale if a migration renames or drops one of
+            # the columns written here.
+            staging = f"tb_copy_{table.name}"
+            session.execute(
+                text(
+                    f'CREATE TEMPORARY TABLE "{staging}" '
+                    f'(LIKE "{table.name}" INCLUDING DEFAULTS) ON COMMIT DROP'
+                )
+            )
+            target = staging
+        else:
+            target = table.name
+
+        _copy_frame(session, target, columns, beliefs_data_frame)
+
+        if allow_overwrite:
+            session.execute(
+                text(
+                    f'INSERT INTO "{table.name}" ({quoted}) '
+                    f'SELECT {quoted} FROM "{staging}" '
+                    "ON CONFLICT (event_start, belief_horizon, source_id, sensor_id, "
+                    "cumulative_probability) "
+                    "DO UPDATE SET event_value = EXCLUDED.event_value"
+                )
+            )
+            session.execute(text(f'DROP TABLE "{staging}"'))
+
+    @classmethod
+    def search_session(
         cls,
         session: Session,
         sensor: SensorDBMixin | int,
@@ -364,6 +490,9 @@ class TimedBeliefDBMixin(TimedBelief):
         place_events_in_sensor_timezone: bool = True,
         custom_filter_criteria: list[BinaryExpression] | None = None,
         custom_join_targets: list[JoinTarget] | None = None,
+        use_materialized_view: bool = True,
+        most_recent_beliefs_mview: Table | None = None,
+        mview_cutoff: datetime | None = None,
     ) -> "BeliefsDataFrame":
         """Search a database session for beliefs about sensor events.
 
@@ -399,7 +528,224 @@ class TimedBeliefDBMixin(TimedBelief):
         :param place_events_in_sensor_timezone: if True (the default), event starts are converted to the timezone of the sensor
         :param custom_filter_criteria: additional filters, such as ones that rely on subclasses
         :param custom_join_targets: additional join targets, to accommodate filters that rely on other targets (e.g. subclasses)
+        :param use_materialized_view: whether to try searching the materialized view (see the timely_beliefs.beliefs.materialized_views module);
+                                      only relevant when selecting the most recent beliefs, and ignored when belief timing filters are set
+                                      (the view caches the global minimum belief horizon, so belief timing filters cannot be applied to it)
+        :param most_recent_beliefs_mview: optionally pass the materialized view Table explicitly (skips looking it up in the database)
+        :param mview_cutoff: only trust the materialized view for events starting before this datetime
+                             (typically the time of its last refresh); later events are looked up in the beliefs table instead,
+                             so they are not missed even if they were recorded after the last refresh
         :returns: a multi-index DataFrame with all relevant beliefs
+        """
+        sensor = cls._get_sensors(session, [sensor], sensor_class)[0]
+        return cls._search_session_group(
+            session=session,
+            sensors=[sensor],
+            event_starts_after=event_starts_after,
+            event_ends_after=event_ends_after,
+            event_starts_before=event_starts_before,
+            event_ends_before=event_ends_before,
+            beliefs_after=beliefs_after,
+            beliefs_before=beliefs_before,
+            horizons_at_least=horizons_at_least,
+            horizons_at_most=horizons_at_most,
+            source=source,
+            most_recent_beliefs_only=most_recent_beliefs_only,
+            most_recent_events_only=most_recent_events_only,
+            most_recent_only=most_recent_only,
+            place_beliefs_in_sensor_timezone=place_beliefs_in_sensor_timezone,
+            place_events_in_sensor_timezone=place_events_in_sensor_timezone,
+            custom_filter_criteria=custom_filter_criteria,
+            custom_join_targets=custom_join_targets,
+            use_materialized_view=use_materialized_view,
+            most_recent_beliefs_mview=most_recent_beliefs_mview,
+            mview_cutoff=mview_cutoff,
+        )[0]
+
+    @classmethod
+    def search_session_multi(
+        cls,
+        session: Session,
+        sensors: list[SensorDBMixin | int],
+        sensor_class: Type[SensorDBMixin] | None = DBSensor,
+        event_starts_after: datetime | None = None,
+        event_ends_after: datetime | None = None,
+        event_starts_before: datetime | None = None,
+        event_ends_before: datetime | None = None,
+        beliefs_after: datetime | None = None,
+        beliefs_before: datetime | None = None,
+        horizons_at_least: timedelta | None = None,
+        horizons_at_most: timedelta | None = None,
+        source: BeliefSource | list[BeliefSource] | None = None,
+        most_recent_beliefs_only: bool = False,
+        most_recent_events_only: bool = False,
+        most_recent_only: bool = False,
+        place_beliefs_in_sensor_timezone: bool = True,
+        place_events_in_sensor_timezone: bool = True,
+        custom_filter_criteria: list[BinaryExpression] | None = None,
+        custom_join_targets: list[JoinTarget] | None = None,
+        use_materialized_view: bool = True,
+        most_recent_beliefs_mview: Table | None = None,
+        mview_cutoff: datetime | None = None,
+    ) -> list[BeliefsDataFrame]:
+        """Search a database session for beliefs about the events of several sensors.
+
+        This takes the same arguments as search_session, except that it takes a list of sensors (or sensor ids).
+        It returns a list with one BeliefsDataFrame for each sensor, in the order of the given sensors,
+        and each of these is the same as what search_session returns for that sensor.
+        A sensor that is given more than once gets its own copy of the frame each time.
+
+        The beliefs table is queried once for each group of sensors that share the timing properties that the given filters depend on,
+        rather than once for each sensor.
+        Without event or belief time filters, all sensors are in one group.
+        Event filters that depend on the event end (event_ends_after, event_starts_before and event_ends_before) group sensors by event resolution.
+        Belief time filters (beliefs_after and beliefs_before) group sensors by knowledge horizon.
+        Searching for only the most recent belief (most_recent_only) queries each sensor on its own.
+
+        :param sensors: sensors to which the beliefs pertain, or their unique sensor ids
+        :returns: a list of multi-index DataFrames with all relevant beliefs, one for each sensor
+        """
+        sensors = cls._get_sensors(session, sensors, sensor_class)
+        filters = dict(
+            event_starts_after=event_starts_after,
+            event_ends_after=event_ends_after,
+            event_starts_before=event_starts_before,
+            event_ends_before=event_ends_before,
+            beliefs_after=beliefs_after,
+            beliefs_before=beliefs_before,
+            horizons_at_least=horizons_at_least,
+            horizons_at_most=horizons_at_most,
+            source=source,
+            most_recent_beliefs_only=most_recent_beliefs_only,
+            most_recent_events_only=most_recent_events_only,
+            most_recent_only=most_recent_only,
+            place_beliefs_in_sensor_timezone=place_beliefs_in_sensor_timezone,
+            place_events_in_sensor_timezone=place_events_in_sensor_timezone,
+            custom_filter_criteria=custom_filter_criteria,
+            custom_join_targets=custom_join_targets,
+            use_materialized_view=use_materialized_view,
+            most_recent_beliefs_mview=most_recent_beliefs_mview,
+            mview_cutoff=mview_cutoff,
+        )
+
+        # Sensors can share a query, if the query filters do not depend on how they differ
+        uses_event_resolution = any(
+            not pd.isnull(value)
+            for value in (event_ends_after, event_starts_before, event_ends_before)
+        )
+        uses_knowledge_horizon = beliefs_after is not None or beliefs_before is not None
+        n_sources = (
+            0 if source is None else len(source) if isinstance(source, list) else 1
+        )
+        one_query_per_sensor = most_recent_only or (
+            most_recent_beliefs_only and most_recent_events_only and n_sources == 1
+        )
+
+        def get_group(sensor: SensorDBMixin):
+            if one_query_per_sensor:
+                return sensor.id
+            group = []
+            if uses_event_resolution:
+                group.append(sensor.event_resolution)
+            if uses_knowledge_horizon:
+                group.append(
+                    sensor_utils.eval_verified_knowledge_horizon_fnc(
+                        sensor.knowledge_horizon_fnc,
+                        sensor.knowledge_horizon_par,
+                        event_resolution=sensor.event_resolution,
+                        get_bounds=True,
+                    )
+                )
+                group.append(
+                    sensor.knowledge_horizon_fnc in (ex_ante.__name__, ex_post.__name__)
+                )
+            return tuple(group)
+
+        groups: dict = {}
+        for sensor in {sensor.id: sensor for sensor in sensors}.values():
+            groups.setdefault(get_group(sensor), []).append(sensor)
+
+        results = {}
+        for group in groups.values():
+            for sensor, df in zip(
+                group, cls._search_session_group(session, group, **filters)
+            ):
+                results[sensor.id] = df
+
+        # A sensor that is given more than once gets a copy each time,
+        # so that changing one result in place does not change the other.
+        returned = set()
+        output = []
+        for sensor in sensors:
+            df = results[sensor.id]
+            output.append(df.copy() if sensor.id in returned else df)
+            returned.add(sensor.id)
+        return output
+
+    @classmethod
+    def _get_sensors(
+        cls,
+        session: Session,
+        sensors: list[SensorDBMixin | int],
+        sensor_class: Type[SensorDBMixin] | None = DBSensor,
+    ) -> list[SensorDBMixin]:
+        """Look up the sensors that were given by their id, using one query."""
+        sensor_ids = [
+            int(sensor) for sensor in sensors if isinstance(sensor, (int, np.integer))
+        ]
+        if not sensor_ids:
+            return list(sensors)
+
+        # Check for proper sensor class
+        if not issubclass(sensor_class, SensorDBMixin):
+            raise ValueError(
+                f"sensor_class {sensor_class} is not a subclass of {SensorDBMixin}"
+            )
+        found = {
+            sensor.id: sensor
+            for sensor in session.execute(
+                select(sensor_class).filter(sensor_class.id.in_(sensor_ids))
+            ).scalars()
+        }
+        missing = sorted(set(sensor_ids) - set(found))
+        if missing:
+            raise ValueError(f"No such sensor(s): {missing}")
+        return [
+            found[int(sensor)] if isinstance(sensor, (int, np.integer)) else sensor
+            for sensor in sensors
+        ]
+
+    @classmethod
+    def _search_session_group(  # noqa: C901
+        cls,
+        session: Session,
+        sensors: list[SensorDBMixin],
+        event_starts_after: datetime | None = None,
+        event_ends_after: datetime | None = None,
+        event_starts_before: datetime | None = None,
+        event_ends_before: datetime | None = None,
+        beliefs_after: datetime | None = None,
+        beliefs_before: datetime | None = None,
+        horizons_at_least: timedelta | None = None,
+        horizons_at_most: timedelta | None = None,
+        source: BeliefSource | list[BeliefSource] | None = None,
+        most_recent_beliefs_only: bool = False,
+        most_recent_events_only: bool = False,
+        most_recent_only: bool = False,
+        place_beliefs_in_sensor_timezone: bool = True,
+        place_events_in_sensor_timezone: bool = True,
+        custom_filter_criteria: list[BinaryExpression] | None = None,
+        custom_join_targets: list[JoinTarget] | None = None,
+        use_materialized_view: bool = True,
+        most_recent_beliefs_mview: Table | None = None,
+        mview_cutoff: datetime | None = None,
+    ) -> list[BeliefsDataFrame]:
+        """Search a database session for beliefs about the events of a group of sensors, using one query.
+
+        See search_session for the arguments.
+        The sensors should share the timing properties that the filters depend on (search_session_multi takes care of that),
+        because the first sensor stands in for all of them.
+        The result has one BeliefsDataFrame for each sensor, in the order of the given sensors.
         """
         source_class = cls.source.property.mapper.class_
 
@@ -429,18 +775,18 @@ class TimedBeliefDBMixin(TimedBelief):
                 beliefs_before, "belief_before"
             )
 
-        # Query sensor, required for its timing properties
-        if isinstance(sensor, int):
-            # Check for proper sensor class
-            if not issubclass(sensor_class, SensorDBMixin):
-                raise ValueError(
-                    f"sensor {sensor} is a {type(sensor)}, which is not a subclass of {SensorDBMixin}"
-                )
-            sensor = session.execute(
-                select(sensor_class).filter(sensor_class.id == sensor)
-            ).scalar_one_or_none()
-            if sensor is None:
-                raise ValueError("No such sensor")
+        # The first sensor stands in for all sensors when it comes to their timing properties
+        sensor = sensors[0]
+        sensor_ids = [s.id for s in sensors]
+        several_sensors = len(sensors) > 1
+
+        def sensor_id_filter(sensor_id_col):
+            if several_sensors:
+                return sensor_id_col.in_(sensor_ids)
+            return sensor_id_col == sensor_ids[0]
+
+        # Several sensors share a query, so rows need to tell which sensor they belong to
+        sensor_id_cols = [cls.sensor_id] if several_sensors else []
 
         # Parse source parameter
         sources: list = []
@@ -448,7 +794,7 @@ class TimedBeliefDBMixin(TimedBelief):
             sources = [source] if not isinstance(source, list) else source
             # Fast-track empty list of sources
             if sources == []:
-                return BeliefsDataFrame(sensor=sensor, beliefs=[])
+                return [BeliefsDataFrame(sensor=s, beliefs=[]) for s in sensors]
 
         # Get bounds on the knowledge horizon (so we can already roughly filter by belief time)
         (
@@ -461,32 +807,39 @@ class TimedBeliefDBMixin(TimedBelief):
             get_bounds=True,
         )
 
-        def apply_event_timing_filters(q):
+        def apply_event_timing_filters(q, event_start_col=None):
             """Apply filters that concern the event time.
 
-            This includes any custom filters
+            By default, filters are applied to the beliefs table's event_start column.
+            Pass event_start_col to apply the same (event_start-only) bounds to another
+            selectable that has an event_start column of its own, such as the
+            materialized view backing most_recent_beliefs_only queries. This lets those
+            bounds be pushed down into the materialized view subquery, so Postgres can
+            use its indexes instead of scanning (and hash-joining) the entire view.
             """
+            if event_start_col is None:
+                event_start_col = cls.event_start
             if not pd.isnull(event_starts_after):
-                q = q.filter(cls.event_start >= event_starts_after)
+                q = q.filter(event_start_col >= event_starts_after)
             if not pd.isnull(event_ends_after):
                 if sensor.event_resolution == timedelta(0):
                     # inclusive
-                    q = q.filter(cls.event_start >= event_ends_after)
+                    q = q.filter(event_start_col >= event_ends_after)
                 else:
                     # exclusive
                     q = q.filter(
-                        cls.event_start > event_ends_after - sensor.event_resolution
+                        event_start_col > event_ends_after - sensor.event_resolution
                     )
             if not pd.isnull(event_starts_before):
                 if sensor.event_resolution == timedelta(0):
                     # inclusive
-                    q = q.filter(cls.event_start <= event_starts_before)
+                    q = q.filter(event_start_col <= event_starts_before)
                 else:
                     # exclusive
-                    q = q.filter(cls.event_start < event_starts_before)
+                    q = q.filter(event_start_col < event_starts_before)
             if not pd.isnull(event_ends_before):
                 q = q.filter(
-                    cls.event_start <= event_ends_before - sensor.event_resolution
+                    event_start_col <= event_ends_before - sensor.event_resolution
                 )
 
             return q
@@ -494,7 +847,7 @@ class TimedBeliefDBMixin(TimedBelief):
         def apply_belief_timing_filters(q):
             """Apply filters that concern the belief timing.
 
-            This includes any custom filters
+            This includes any custom filter criteria and join targets.
             """
 
             # Apply rough belief time filter
@@ -533,13 +886,29 @@ class TimedBeliefDBMixin(TimedBelief):
             return q
 
         # Main query
+        # Select timing columns as epoch microseconds, so the driver returns integers
+        # rather than datetime/timedelta objects - materializing Python objects
+        # for each row dominates the fetch time of large results otherwise.
+        # date_part is used rather than extract, because it returns float8 on all
+        # PostgreSQL versions, whereas extract returns numeric since v14, which is
+        # about 40% slower to compute (the cast keeps both out of Python as ints).
+        # The float8 route is exact for the microsecond-precision values PostgreSQL
+        # stores, as long as the epoch stays within 2**53 microseconds of 1970
+        # (i.e. between the years 1685 and 2255, and for horizons under 285 years):
+        # the double rounds to within a quarter microsecond, and the cast to bigint
+        # rounds (rather than truncates) that back to the exact microsecond.
         q = select(
-            cls.event_start,
-            cls.belief_horizon,
+            cast(
+                func.date_part("epoch", cls.event_start) * 1_000_000, BigInteger
+            ).label("event_start"),
+            cast(
+                func.date_part("epoch", cls.belief_horizon) * 1_000_000, BigInteger
+            ).label("belief_horizon"),
             cls.source_id,
             cls.cumulative_probability,
             cls.event_value,
-        ).filter(cls.sensor_id == sensor.id)
+            *sensor_id_cols,
+        ).filter(sensor_id_filter(cls.sensor_id))
 
         q = apply_event_timing_filters(q)
         q = apply_belief_timing_filters(q)
@@ -562,8 +931,11 @@ class TimedBeliefDBMixin(TimedBelief):
             raise ValueError(
                 "most_recent_events|beliefs_only can not be used with most_recent_only."
             )
+        if most_recent_only and several_sensors:
+            raise ValueError("most_recent_only can only be used with one sensor.")
 
         # Apply most recent beliefs filter as subquery
+        rank_most_recent_beliefs = False
         most_recent_beliefs_only_incompatible_criteria = (
             beliefs_before is not None or beliefs_after is not None
         ) and sensor.knowledge_horizon_fnc not in (ex_ante.__name__, ex_post.__name__)
@@ -571,34 +943,126 @@ class TimedBeliefDBMixin(TimedBelief):
             most_recent_beliefs_only
             and not most_recent_beliefs_only_incompatible_criteria
         ):
-            subq = select(
-                cls.event_start,
-                cls.source_id,
-                func.min(cls.belief_horizon).label("most_recent_belief_horizon"),
+
+            def most_recent_beliefs_subquery():
+                """Select the minimum belief horizon per event per source, from the beliefs table."""
+                subq = select(
+                    cls.event_start,
+                    cls.source_id,
+                    func.min(cls.belief_horizon).label("most_recent_belief_horizon"),
+                    *sensor_id_cols,
+                )
+                # Apply event and belief timing filters to the subquery, too,
+                # before taking the minimum horizon (the former is crucial for speed)
+                subq = apply_event_timing_filters(subq)
+                subq = apply_belief_timing_filters(subq)
+                return subq.filter(sensor_id_filter(cls.sensor_id)).group_by(
+                    cls.event_start, cls.source_id, *sensor_id_cols
+                )
+
+            # The materialized view caches the global minimum belief horizon,
+            # so it cannot be used when belief timing filters (rough belief-time
+            # bounds or horizon bounds) are set, since the fallback subquery
+            # applies those filters BEFORE taking MIN(belief_horizon), whereas
+            # the mview only has the unfiltered global minimum cached. Likewise,
+            # it cannot be used for custom filter criteria whose truth value can
+            # vary within a (event_start, source_id) group of the beliefs table
+            # (e.g. a criterion on event_value or belief_horizon), for the same
+            # reason: the fallback subquery applies custom_filter_criteria before
+            # the MIN, so the mview join (which applies them after) could
+            # silently drop an event whose globally-most-recent belief happens
+            # to fail the criterion, even though an earlier belief for that event
+            # would have passed it.
+            mview = None
+            custom_criteria_ok = (
+                custom_filter_criteria is None
+                or len(custom_filter_criteria) == 0
+                or _custom_criteria_are_group_constant(
+                    custom_filter_criteria, cls.__table__
+                )
             )
-            # Apply event and belief timing filters to the subquery, too,
-            # before taking the minimum horizon (the former is crucial for speed)
-            subq = apply_event_timing_filters(subq)
-            subq = apply_belief_timing_filters(subq)
-            subq = (
-                subq.filter(cls.sensor_id == sensor.id)
-                .group_by(cls.event_start, cls.source_id)
-                .subquery()
-            )
-            q = q.join(
-                subq,
-                and_(
-                    cls.event_start == subq.c.event_start,
-                    cls.source_id == subq.c.source_id,
-                    cls.belief_horizon == subq.c.most_recent_belief_horizon,
-                ),
-            )
+            if (
+                use_materialized_view
+                and pd.isnull(horizons_at_least)
+                and pd.isnull(horizons_at_most)
+                and pd.isnull(beliefs_after)
+                and pd.isnull(beliefs_before)
+                and custom_criteria_ok
+            ):
+                mview = (
+                    most_recent_beliefs_mview
+                    if most_recent_beliefs_mview is not None
+                    else get_most_recent_beliefs_mview(session)
+                )
+            elif (
+                use_materialized_view
+                and pd.isnull(horizons_at_least)
+                and pd.isnull(horizons_at_most)
+                and pd.isnull(beliefs_after)
+                and pd.isnull(beliefs_before)
+                and not custom_criteria_ok
+            ):
+                logger.debug(
+                    "Bypassing the materialized view for most_recent_beliefs_only, "
+                    "because the given custom filter criteria could not be verified "
+                    "as constant within a (event_start, source_id) group of the "
+                    "beliefs table."
+                )
+            if mview is not None:
+                mview_select = select(
+                    mview.c.event_start,
+                    mview.c.source_id,
+                    mview.c.most_recent_belief_horizon,
+                    *([mview.c.sensor_id] if several_sensors else []),
+                ).filter(sensor_id_filter(mview.c.sensor_id))
+                # Push the same event_start bounds down into the mview select, so
+                # Postgres can use the mview's indexes instead of scanning (and
+                # hash-joining) the entire view.
+                mview_select = apply_event_timing_filters(
+                    mview_select, mview.c.event_start
+                )
+                if mview_cutoff is not None:
+                    # Only trust the view for events starting before the cutoff;
+                    # look up later events in the beliefs table instead, so events
+                    # recorded after the view's last refresh are not missed.
+                    subq = union_all(
+                        mview_select.filter(mview.c.event_start < mview_cutoff),
+                        most_recent_beliefs_subquery().filter(
+                            cls.event_start >= mview_cutoff
+                        ),
+                    ).subquery()
+                else:
+                    subq = mview_select.subquery()
+            else:
+                subq = None
+            if subq is not None:
+                q = q.join(
+                    subq,
+                    and_(
+                        cls.event_start == subq.c.event_start,
+                        cls.source_id == subq.c.source_id,
+                        cls.belief_horizon == subq.c.most_recent_belief_horizon,
+                        *(
+                            [cls.sensor_id == subq.c.sensor_id]
+                            if several_sensors
+                            else []
+                        ),
+                    ),
+                )
+            else:
+                # Without a materialized view, rank the beliefs in a single pass (see below),
+                # rather than joining the beliefs table to its own GROUP BY:
+                # when Postgres underestimates the number of beliefs in the window,
+                # it runs that GROUP BY once per belief, taking quadratic time.
+                rank_most_recent_beliefs = True
 
         # Apply most recent events filter as subquery
         if most_recent_events_only:
+
             subq_most_recent_events = select(
                 cls.source_id,
                 func.max(cls.event_start).label("most_recent_event_start"),
+                *sensor_id_cols,
             )
             subq_most_recent_events = apply_event_timing_filters(
                 subq_most_recent_events
@@ -607,8 +1071,8 @@ class TimedBeliefDBMixin(TimedBelief):
                 subq_most_recent_events
             )
             subq_most_recent_events = (
-                subq_most_recent_events.filter(cls.sensor_id == sensor.id)
-                .group_by(cls.source_id)
+                subq_most_recent_events.filter(sensor_id_filter(cls.sensor_id))
+                .group_by(cls.source_id, *sensor_id_cols)
                 .subquery()
             )
             q = q.join(
@@ -617,6 +1081,11 @@ class TimedBeliefDBMixin(TimedBelief):
                     cls.source_id == subq_most_recent_events.c.source_id,
                     cls.event_start
                     == subq_most_recent_events.c.most_recent_event_start,
+                    *(
+                        [cls.sensor_id == subq_most_recent_events.c.sensor_id]
+                        if several_sensors
+                        else []
+                    ),
                 ),
             )
 
@@ -626,22 +1095,58 @@ class TimedBeliefDBMixin(TimedBelief):
         if most_recent_only:
             q = q.order_by(cls.event_start.desc(), cls.belief_horizon.asc()).limit(1)
 
+        # Keep the beliefs with the minimum horizon per event per source.
+        # rank() rather than row_number() or DISTINCT ON,
+        # so that all rows tied at the minimum horizon survive (e.g. the quantiles of a probabilistic belief).
+        # This goes last, so the ranking sees exactly the rows the query selects.
+        if rank_most_recent_beliefs:
+            ranked = q.add_columns(
+                func.rank()
+                .over(
+                    partition_by=(cls.event_start, cls.source_id, *sensor_id_cols),
+                    order_by=cls.belief_horizon,
+                )
+                .label("horizon_rank")
+            ).subquery()
+            q = select(
+                ranked.c.event_start,
+                ranked.c.belief_horizon,
+                ranked.c.source_id,
+                ranked.c.cumulative_probability,
+                ranked.c.event_value,
+                *([ranked.c.sensor_id] if several_sensors else []),
+            ).filter(ranked.c.horizon_rank == 1)
+
         # Useful debugging code, let's keep it here
         # from sqlalchemy.dialects import postgresql
-        # print(q.compile(dialect=postgresql.dialect()))
+        # print("\nQuery for beliefs:\n")
+        # print(q.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+        # print("\n\n")
 
         # Build our DataFrame of beliefs
-        df = pd.DataFrame(session.execute(q))
+        # Execute on the Core connection to skip needless ORM row processing;
+        # flush first to retain the visibility of pending beliefs that
+        # the ORM's autoflush would otherwise have taken care of
+        if session.autoflush:
+            session.flush()
+        rows = session.connection().execute(q).fetchall()
+        if not rows:
+            return [BeliefsDataFrame(sensor=s) for s in sensors]
 
-        if df.empty:
-            return BeliefsDataFrame(sensor=sensor)
-        df.columns = [
-            "event_start",
-            "belief_horizon",
-            "source_id",
-            "cumulative_probability",
-            "event_value",
-        ]
+        # Read each column straight into a typed array, rather than transposing the
+        # rows first, which would hold a second copy of the whole result in memory
+        def column(i: int, dtype) -> np.ndarray:
+            return np.fromiter((row[i] for row in rows), dtype=dtype, count=len(rows))
+
+        df = pd.DataFrame(
+            {
+                "event_start": pd.to_datetime(column(0, np.int64), unit="us", utc=True),
+                "source_id": column(2, np.int64),
+                "cumulative_probability": column(3, float),
+                "event_value": column(4, float),
+            }
+        )
+        belief_horizons = pd.to_timedelta(column(1, np.int64), unit="us")
 
         # Fill in sources
         if source is None:
@@ -653,27 +1158,61 @@ class TimedBeliefDBMixin(TimedBelief):
         df["source_id"] = df["source_id"].map(source_map)
         df = df.rename(columns={"source_id": "source"})
 
-        # Build our BeliefsDataFrame
-        df = BeliefsDataFrame(df, sensor=sensor)
-        df = df.convert_index_from_belief_horizon_to_time()
+        def finish(sensor, df, belief_horizons) -> BeliefsDataFrame:
+            """Turn the rows of one sensor into its BeliefsDataFrame."""
 
-        # Actually filter by belief time
-        if beliefs_after is not None:
-            df = df[df.index.get_level_values("belief_time") >= beliefs_after]
-        if beliefs_before is not None:
-            df = df[df.index.get_level_values("belief_time") <= beliefs_before]
+            # Compute belief times directly (cf. the belief_times property),
+            # so the BeliefsDataFrame is constructed with its final index right away,
+            # rather than building a belief_horizon index first and replacing it afterwards
+            event_starts = pd.DatetimeIndex(df["event_start"])
+            knowledge_times = sensor.knowledge_time(
+                event_starts, sensor.event_resolution
+            )
+            df["belief_time"] = knowledge_times - belief_horizons
 
-        # Select most recent beliefs using postprocessing in case of incompatible search criteria
-        if most_recent_beliefs_only and most_recent_beliefs_only_incompatible_criteria:
-            df = belief_utils.select_most_recent_belief(df)
+            # Build our BeliefsDataFrame
+            df = BeliefsDataFrame(df, sensor=sensor).sort_index()
 
-        # Convert timezone of beliefs and events to sensor timezone
-        if place_beliefs_in_sensor_timezone:
-            df = df.convert_timezone_of_belief_timing_index(sensor.timezone)
-        if place_events_in_sensor_timezone:
-            df = df.convert_timezone_of_event_timing_index(sensor.timezone)
+            # Actually filter by belief time
+            if beliefs_after is not None:
+                df = df[df.index.get_level_values("belief_time") >= beliefs_after]
+            if beliefs_before is not None:
+                df = df[df.index.get_level_values("belief_time") <= beliefs_before]
 
-        return df
+            # Select most recent beliefs using postprocessing in case of incompatible search criteria
+            if (
+                most_recent_beliefs_only
+                and most_recent_beliefs_only_incompatible_criteria
+            ):
+                df = belief_utils.select_most_recent_belief(df)
+
+            # Convert timezone of beliefs and events to sensor timezone
+            if place_beliefs_in_sensor_timezone:
+                df = df.convert_timezone_of_belief_timing_index(sensor.timezone)
+            if place_events_in_sensor_timezone:
+                df = df.convert_timezone_of_event_timing_index(sensor.timezone)
+
+            return df
+
+        if not several_sensors:
+            return [finish(sensor, df, belief_horizons)]
+
+        # Split the rows by sensor, in one pass over the rows
+        # (comparing all rows with each sensor would cost O(rows x sensors))
+        row_sensor_ids = column(5, np.int64)
+        positions = (
+            pd.Series(row_sensor_ids).groupby(row_sensor_ids, sort=False).indices
+        )
+        results = []
+        for s in sensors:
+            i = positions.get(s.id)
+            if i is None:
+                results.append(BeliefsDataFrame(sensor=s))
+                continue
+            results.append(
+                finish(s, df.take(i).reset_index(drop=True), belief_horizons[i])
+            )
+        return results
 
 
 class DBTimedBelief(Base, TimedBeliefDBMixin):
@@ -750,7 +1289,7 @@ class BeliefsSeries(pd.Series):
         def _constructor(self):
             return partial(BeliefsSeries)
 
-        if version.parse(pd.__version__) >= version.parse("2.2.0"):
+        if version.parse(pd.__version__) >= version.parse("2.0.0"):
 
             def _constructor_from_mgr(self, mgr, axes):
                 s = BeliefsSeries._from_mgr(mgr, axes)
@@ -787,7 +1326,15 @@ class BeliefsSeries(pd.Series):
         return self
 
     def __init__(self, *args, **kwargs):
+        sensor: Sensor | None = kwargs.pop("sensor", None)
+        event_resolution: TimedeltaLike | None = kwargs.pop("event_resolution", None)
         super().__init__(*args, **kwargs)
+        if len(args) > 0 and isinstance(args[0], (BeliefsSeries, BeliefsDataFrame)):
+            if sensor is None:
+                sensor = getattr(args[0], "sensor", None)
+            if event_resolution is None:
+                event_resolution = getattr(args[0], "event_resolution", None)
+        assign_sensor_and_event_resolution(self, sensor, event_resolution)
         return
 
     def __repr__(self):
@@ -801,7 +1348,18 @@ class BeliefsSeries(pd.Series):
         :returns: a timedelta for regularly spaced observations
                   None for irregularly spaced observations
         """
-        return pd.Timedelta(pd.infer_freq(self.index.unique("event_start")))
+        if len(self) < 2:
+            return self.event_resolution
+        elif len(self) == 2:
+            # Pandas cannot infer an event frequency, but we can (try)
+            return abs(self.event_starts[-1] - self.event_starts[0])
+        try:
+            return pd.Timedelta(pd.infer_freq(self.index.unique("event_start")))
+        except ValueError as exc:
+            if str(exc) == "unit abbreviation w/o a number":
+                return pd.Timedelta(
+                    f"1{pd.infer_freq(self.index.unique('event_start'))}"
+                )
 
 
 class BeliefsDataFrame(pd.DataFrame):
@@ -843,7 +1401,7 @@ class BeliefsDataFrame(pd.DataFrame):
 
         return f
 
-    if version.parse(pd.__version__) >= version.parse("2.2.0"):
+    if version.parse(pd.__version__) >= version.parse("2.0.0"):
 
         def _constructor_from_mgr(self, mgr, axes):
             df = BeliefsDataFrame._from_mgr(mgr, axes)
@@ -899,6 +1457,16 @@ class BeliefsDataFrame(pd.DataFrame):
             for name in self._metadata:
                 object.__setattr__(self, name, getattr(other, name, None))
         return self
+
+    def __setattr__(self, name, value):
+        """Clear the cache of sliced columns when metadata changes, so slicing afterwards does not return stale metadata.
+
+        Pandas caches each BeliefsSeries it slices from a DataFrame column,
+        and a cached BeliefsSeries keeps the metadata it was sliced with.
+        """
+        if name in self._metadata and "_item_cache" in self.__dict__:
+            self._clear_item_cache()
+        super().__setattr__(name, value)
 
     def __init__(  # noqa: C901 todo: refactor, e.g. by detecting initialization method
         self, *args, **kwargs
@@ -1103,21 +1671,26 @@ class BeliefsDataFrame(pd.DataFrame):
         )
         return self.append(BeliefsDataFrame(sensor=self.sensor, beliefs=beliefs))
 
+    def _replace_multi_index_level(
+        self, level: str, by: Any, sort: bool = True
+    ) -> "BeliefsDataFrame":
+        if isinstance(by, (datetime, pd.Timestamp)):
+            by = pd.DatetimeIndex(data=[by] * len(self.index), name=level)
+        elif not isinstance(by, pd.Index):
+            by = pd.Index(data=[by] * len(self.index), name=level)
+        return tb_utils.replace_multi_index_level(self, level, by, sort=sort)
+
     def convert_index_from_belief_time_to_horizon(self) -> "BeliefsDataFrame":
-        return tb_utils.replace_multi_index_level(
-            self, "belief_time", self.belief_horizons
-        )
+        return self._replace_multi_index_level("belief_time", self.belief_horizons)
 
     def convert_index_from_belief_horizon_to_time(self) -> "BeliefsDataFrame":
-        return tb_utils.replace_multi_index_level(
-            self, "belief_horizon", self.belief_times
-        )
+        return self._replace_multi_index_level("belief_horizon", self.belief_times)
 
     def convert_index_from_event_end_to_start(self) -> "BeliefsDataFrame":
-        return tb_utils.replace_multi_index_level(self, "event_end", self.event_starts)
+        return self._replace_multi_index_level("event_end", self.event_starts)
 
     def convert_index_from_event_start_to_end(self) -> "BeliefsDataFrame":
-        return tb_utils.replace_multi_index_level(self, "event_start", self.event_ends)
+        return self._replace_multi_index_level("event_start", self.event_ends)
 
     def convert_timezone_of_belief_timing_index(
         self, timezone: str | pytz.timezone
@@ -1125,11 +1698,7 @@ class BeliefsDataFrame(pd.DataFrame):
         if "belief_horizon" in self.index.names:
             return self  # timedeltas don't have timezones
         elif "belief_time" in self.index.names:
-            return tb_utils.replace_multi_index_level(
-                self,
-                "belief_time",
-                pd.to_datetime(self.belief_times, utc=True).tz_convert(timezone),
-            )
+            return self._convert_timezone_of_index_level("belief_time", timezone)
         else:
             raise ValueError(
                 "Missing level 'belief_horizon' or 'belief_time' in index."
@@ -1139,19 +1708,39 @@ class BeliefsDataFrame(pd.DataFrame):
         self, timezone: str | pytz.timezone
     ) -> "BeliefsDataFrame":
         if "event_end" in self.index.names:
-            return tb_utils.replace_multi_index_level(
-                self,
-                "event_end",
-                pd.to_datetime(self.event_ends, utc=True).tz_convert(timezone),
-            )
+            return self._convert_timezone_of_index_level("event_end", timezone)
         elif "event_start" in self.index.names:
-            return tb_utils.replace_multi_index_level(
-                self,
-                "event_start",
-                pd.to_datetime(self.event_starts, utc=True).tz_convert(timezone),
-            )
+            return self._convert_timezone_of_index_level("event_start", timezone)
         else:
             raise ValueError("Missing level 'event_start' or 'event_end' in index.")
+
+    def _convert_timezone_of_index_level(
+        self, level: str, timezone: str | pytz.timezone
+    ) -> "BeliefsDataFrame":
+        """Convert the timezone of a datetime index level.
+
+        Timezone conversion preserves the actual instants, so neither the codes nor
+        the sort order of the index change: the unique level values can be converted
+        directly, and no re-sorting is needed.
+
+        Like replace_multi_index_level, this returns a frame with its own data.
+        """
+        i = self.index.names.index(level)
+        level_values = self.index.levels[i]
+        if isinstance(level_values, pd.DatetimeIndex) and level_values.tz is not None:
+            df = self.copy(deep=True)
+            df.index = self.index.set_levels(
+                level_values.tz_convert(timezone), level=level
+            )
+            return df
+        # Fallback for naive or object-dtype levels
+        return self._replace_multi_index_level(
+            level,
+            pd.to_datetime(self.index.get_level_values(level), utc=True).tz_convert(
+                timezone
+            ),
+            sort=False,
+        )
 
     def drop_belief_time_or_horizon_index_level(self) -> "BeliefsDataFrame":
         return self.droplevel(
@@ -1195,7 +1784,35 @@ class BeliefsDataFrame(pd.DataFrame):
         :returns: a timedelta for regularly spaced observations
                   None for irregularly spaced observations
         """
-        return pd.Timedelta(pd.infer_freq(self.index.unique("event_start")))
+        unique_event_starts = self.index.unique("event_start")
+        if len(unique_event_starts) < 2:
+            return self.event_resolution
+        elif len(unique_event_starts) == 2:
+            # Pandas cannot infer an event frequency, but we can (try)
+            return abs(unique_event_starts[-1] - unique_event_starts[0])
+        try:
+            return pd.Timedelta(pd.infer_freq(unique_event_starts))
+        except ValueError as exc:
+            if str(exc) == "unit abbreviation w/o a number":
+                return pd.Timedelta(f"1{pd.infer_freq(unique_event_starts)}")
+
+    @property
+    def most_common_event_frequency(self) -> timedelta:
+        """Most common duration between event starts.
+
+        Unlike event_frequency, this also works when the data contains gaps,
+        as long as the gaps are integer multiples of the base resolution.
+        """
+        # If data is perfectly regular, reuse inferred frequency
+        freq = self.event_frequency
+        if not pd.isna(freq):
+            return freq
+
+        event_starts = pd.to_datetime(self.event_starts.unique())
+
+        diffs = pd.Series(event_starts).sort_values().diff().dropna()
+
+        return diffs.mode().iloc[0]
 
     @property
     def knowledge_times(self) -> pd.DatetimeIndex:
@@ -1218,8 +1835,8 @@ class BeliefsDataFrame(pd.DataFrame):
             return self.index.get_level_values("belief_horizon")
         else:
             return (
-                self.knowledge_times.tz_convert("UTC")
-                - self.belief_times.tz_convert("UTC")
+                pd.DatetimeIndex(self.knowledge_times).tz_convert("UTC")
+                - pd.DatetimeIndex(self.belief_times).tz_convert("UTC")
             ).rename("belief_horizon")
 
     @property
@@ -1446,10 +2063,9 @@ class BeliefsDataFrame(pd.DataFrame):
             ]
         df = belief_utils.select_most_recent_belief(df)
         if update_belief_times is True:
-            return tb_utils.replace_multi_index_level(
-                df,
-                "belief_time",
-                pd.DatetimeIndex(data=[belief_time_window[1]] * len(df.index)),
+            return df._replace_multi_index_level(
+                level="belief_time",
+                by=belief_time_window[1],
             )
         else:
             return df
@@ -1517,6 +2133,7 @@ class BeliefsDataFrame(pd.DataFrame):
         keep_only_most_recent_belief: bool = False,
         keep_nan_values: bool = False,
         boundary_policy: str = "first",
+        method: Literal["mean", "sum"] = "mean",
     ) -> "BeliefsDataFrame":
         """Aggregate over multiple events (downsample) or split events into multiple sub-events (upsample).
 
@@ -1526,9 +2143,12 @@ class BeliefsDataFrame(pd.DataFrame):
           todo: this distinction was introduced in timely-beliefs==1.15.0 and still needs to be incorporated in code
         - upsampling or downsampling
           note: this function supports both
-        - different resampling methods (e.g. 'mean', 'interpolate' or 'first')
-          note: this function defaults to 'mean' for downsampling and 'pad' for upsampling
-          todo: allow to set this explicitly, and derive a default from a sensor attribute
+        - different resampling methods, e.g. 'mean' and 'sum' ('interpolate' or 'first' may be implemented later)
+          note: - the names of the resampling methods are relevant to downsampling
+                - corresponding methods are picked for upsampling:
+                  - 'ffill' (upsampling) for 'mean' (downsampling)
+                  - equal split (upsampling) for 'sum' (downsampling)
+          todo: allow to derive a default from a sensor attribute
         - different event resolutions (e.g. instantaneous recordings vs. hourly averages)
           note: this function only supports few less complex cases of resampling instantaneous sensors
         - daylight savings time (DST) transitions
@@ -1584,6 +2204,8 @@ class BeliefsDataFrame(pd.DataFrame):
         if df.event_resolution == timedelta(0):
             if df.lineage.number_of_events != len(df):
                 raise NotImplementedError("Please file a GitHub ticket.")
+            if method != "mean":
+                raise NotImplementedError("Please file a GitHub ticket.")
             return belief_utils.resample_instantaneous_events(df, event_resolution)
 
         belief_timing_col = (
@@ -1606,7 +2228,7 @@ class BeliefsDataFrame(pd.DataFrame):
             if event_resolution > self.event_resolution:
                 # downsample
                 column_functions = {
-                    "event_value": "mean",
+                    "event_value": method,
                     "source": "first",  # keep the only source
                     belief_timing_col: (
                         "max" if belief_timing_col == "belief_time" else "min"
@@ -1616,7 +2238,6 @@ class BeliefsDataFrame(pd.DataFrame):
                 df = downsample_beliefs_data_frame(
                     df, event_resolution, column_functions
                 )
-                df.event_resolution = event_resolution
             else:
                 # upsample
                 df = df.reset_index(
@@ -1627,13 +2248,18 @@ class BeliefsDataFrame(pd.DataFrame):
                     event_resolution=event_resolution,
                     keep_nan_values=keep_nan_values,
                     boundary_policy=boundary_policy,
+                    method=method,
                 )
                 df = df.set_index(
                     [belief_timing_col, "source", "cumulative_probability"], append=True
                 )
+                if keep_only_most_recent_belief:
+                    df = belief_utils.select_most_recent_belief(df)
 
         # slow track in case each event has more than 1 belief or probabilistic beliefs
         else:
+            if method != "mean":
+                raise NotImplementedError("Please file a GitHub ticket.")
             if belief_timing_col == "belief_horizon":
                 df = df.convert_index_from_belief_horizon_to_time()
             df = belief_utils.resample_event_start(
@@ -2222,7 +2848,7 @@ def assign_sensor_and_event_resolution(df, sensor, event_resolution):
     df.sensor = sensor
     df.event_resolution = (
         event_resolution
-        if event_resolution
+        if event_resolution is not None
         else sensor.event_resolution if sensor else None
     )
 
@@ -2240,15 +2866,161 @@ def downsample_beliefs_data_frame(
     )
     event_timing_col = "event_start" if "event_start" in index_levels else "event_end"
     levels_to_reset = [lvl for lvl in index_levels if lvl != event_timing_col]
-    return pd.concat(
+    df = pd.concat(
         [
             getattr(
                 df.reset_index(level=levels_to_reset)[col]
                 .to_frame()
-                .resample(event_resolution),
+                .resample(event_resolution, origin="start"),
                 att,
             )()
             for col, att in col_att_dict.items()
         ],
         axis=1,
     ).set_index([belief_timing_col, "source", "cumulative_probability"], append=True)
+    df.event_resolution = event_resolution
+    return df
+
+
+def _should_copy(session: Session, table: Table, frame: pd.DataFrame) -> bool:
+    """Whether this batch of beliefs is worth streaming with COPY.
+
+    COPY is PostgreSQL-only, so any other backend keeps the multi-row INSERT.
+    """
+    if len(frame) < COPY_THRESHOLD:
+        return False
+    bind = session.get_bind()
+    if bind is None or bind.dialect.name != "postgresql":
+        return False
+    # A column the frame leaves out falls back to the table's own DEFAULT under COPY,
+    # and a default declared in Python (as cumulative_probability's 0.5 is) never
+    # reaches the table. INSERT fills those in itself, so let it.
+    return not any(
+        column.default is not None and column.name not in frame.columns
+        for column in table.columns
+    )
+
+
+class _CsvRows(io.TextIOBase):
+    """The frame's rows as CSV, rendered while the driver reads them.
+
+    Only ``read`` is used: psycopg2's ``copy_expert`` pulls from it, and the psycopg 3
+    branch pushes what it returns.
+    """
+
+    def __init__(self, frame: pd.DataFrame, columns: list[str]):
+        self._rows = frame[columns].itertuples(index=False, name=None)
+        self._buffer = io.StringIO()
+        self._writer = csv.writer(self._buffer, lineterminator="\n")
+        self._pending = ""
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int | None = -1) -> str:
+        while size is None or size < 0 or len(self._pending) < size:
+            self._buffer.seek(0)
+            self._buffer.truncate(0)
+            rows = list(islice(self._rows, 1000))
+            if not rows:
+                break
+            self._writer.writerows(
+                [_as_copy_value(value) for value in row] for row in rows
+            )
+            self._pending += self._buffer.getvalue()
+        if size is None or size < 0:
+            chunk, self._pending = self._pending, ""
+            return chunk
+        chunk, self._pending = self._pending[:size], self._pending[size:]
+        return chunk
+
+    def readline(self, size: int | None = -1) -> str:  # pragma: no cover
+        raise io.UnsupportedOperation("_CsvRows is read-in-chunks only")
+
+
+def _copy_frame(
+    session: Session,
+    table_name: str,
+    columns: list[str],
+    frame: pd.DataFrame,
+) -> None:
+    """Stream a frame into a PostgreSQL table with COPY, inside the session's transaction.
+
+    The rows are written as CSV: PostgreSQL reads an unquoted empty field as NULL, and
+    the csv module handles quoting and escaping, which hand-rolled text formatting
+    tends to get wrong on exactly the values that are rare enough not to show up in
+    testing.
+    """
+    reader = _CsvRows(frame, columns)
+
+    quoted = ", ".join(f'"{c}"' for c in columns)
+    # An explicit NULL marker, rather than CSV's default of an unquoted empty field,
+    # which would make an empty string in a text column indistinguishable from NULL.
+    # No column of a belief is text, but a table built on this mixin may well add one.
+    # A text value that is itself "\\N" would come back as NULL, which is the same
+    # corner COPY's own text format has always had.
+    statement = (
+        f'COPY "{table_name}" ({quoted}) FROM STDIN '
+        f"WITH (FORMAT csv, NULL '{_COPY_NULL}')"
+    )
+
+    # Go through session.connection() so the COPY joins the session's transaction and
+    # is rolled back with it.
+    connection = session.connection()
+    dialect = connection.dialect
+    try:
+        with connection.connection.driver_connection.cursor() as cursor:
+            if hasattr(cursor, "copy_expert"):  # psycopg2
+                cursor.copy_expert(statement, reader)
+            else:  # psycopg 3
+                with cursor.copy(statement) as copy:
+                    while chunk := reader.read(_COPY_CHUNK_SIZE):
+                        copy.write(chunk)
+    except dialect.dbapi.Error as error:
+        # Driving the cursor directly means SQLAlchemy never sees the failure, so a
+        # unique violation would surface as a raw psycopg error rather than as
+        # IntegrityError. Wrap it the way an ordinary execute would have.
+        raise DBAPIError.instance(
+            statement, None, error, dialect.dbapi.Error, dialect=dialect
+        ) from error
+
+
+def _as_copy_value(value):
+    """Render one value the way PostgreSQL's CSV COPY parser expects it.
+
+    Called once per cell, which is where most of a batch now goes: about 175,000
+    calls for 29,000 beliefs, and roughly three quarters of the time spent building
+    the payload. That is deliberate, and was measured rather than assumed. Converting
+    column-wise instead and handing the frame to ``DataFrame.to_csv`` renders the same
+    payload about 1.7x faster, but costs two things worth more than the time:
+
+    - ``to_csv``'s ``na_rep`` cannot tell a missing value from a NaN, so a NaN event
+      value would be written as the NULL marker and break on event_value's NOT NULL
+      constraint, which is the regression this function's NaN branch exists to avoid.
+    - ``to_csv`` renders the whole payload as one string, which is what _CsvRows was
+      written to avoid holding for a batch of a million beliefs.
+
+    Both are answerable -- special-case the float columns, chunk the frame -- but only
+    by rebuilding column-wise what this does per value, and the whole batch would come
+    out around 20% faster in return.
+    """
+    if value is None or value is pd.NaT or value is pd.NA:
+        # The NULL marker, which is what a bound None was. An empty field is left to
+        # mean an empty string, so a nullable text column can hold either.
+        return _COPY_NULL
+    if isinstance(value, float) and math.isnan(value):
+        # Not NULL: a bound NaN went into a float column as NaN, and PostgreSQL's float
+        # input accepts "NaN", so this path stores what the multi-row INSERT stored.
+        # Leaving the field empty would instead break on a NOT NULL column such as
+        # event_value.
+        return "NaN"
+    if isinstance(value, (pd.Timedelta, timedelta)):
+        # An interval literal, rather than str(timedelta), whose "1 day, 2:00:00" form
+        # PostgreSQL does not accept. Whole microseconds, rather than total_seconds(),
+        # whose float repr turns into exponent notation below 1e-4 ("1.5e-05 seconds"),
+        # which the interval parser rejects. Integer division keeps negative horizons
+        # intact, and microseconds are the resolution an interval column stores anyway.
+        return f"{value // timedelta(microseconds=1)} microseconds"
+    if isinstance(value, (pd.Timestamp, datetime)):
+        return value.isoformat()
+    return value

@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import warnings
 from datetime import datetime, timedelta
-from typing import Union
+from typing import Literal, Union
 
 import numpy as np
 import pandas as pd
@@ -32,34 +32,46 @@ def select_most_recent_belief(
 ) -> "classes.BeliefsDataFrame":
     """Drop all but most recent (non-NaN) belief."""
 
-    if df.empty:
-        return df
-
-    # Drop NaN beliefs before selecting the most recent
-    df = df.for_each_belief(
-        lambda x: x.dropna() if x.isnull().all()["event_value"] else x
-    )
-    if df.empty:
+    if df.empty or df.lineage.unique_beliefs_per_event_per_source:
         return df
 
     if "belief_horizon" in df.index.names:
-        return df.groupby(level=["event_start", "source"], group_keys=False).apply(
-            lambda x: x.xs(
-                min(x.lineage.belief_horizons),
-                level="belief_horizon",
-                drop_level=False,
-            )
-        )
+        timing_level, agg = "belief_horizon", "min"
     elif "belief_time" in df.index.names:
-        return df.groupby(level=["event_start", "source"], group_keys=False).apply(
-            lambda x: x.xs(
-                max(x.lineage.belief_times), level="belief_time", drop_level=False
-            )
-        )
+        timing_level, agg = "belief_time", "max"
     else:
         raise KeyError(
             "No belief_horizon or belief_time index level found in DataFrame."
         )
+    event_level = "event_start" if "event_start" in df.index.names else "event_end"
+
+    def level_codes(index: pd.MultiIndex, names: list) -> list:
+        return [index.codes[index.names.index(name)] for name in names]
+
+    # Drop NaN beliefs (i.e. beliefs whose event values are all NaN)
+    # before selecting the most recent
+    valid = pd.Series(df["event_value"].to_numpy()).notna()
+    keep = (
+        valid.groupby(level_codes(df.index, [event_level, timing_level, "source"]))
+        .transform("any")
+        .to_numpy()
+    )
+    if not keep.all():
+        df = df[keep]
+        if df.empty:
+            return df
+
+    # Keep the most recent belief per event and source, i.e. the minimum
+    # belief horizon (or the maximum belief time), retaining all of its
+    # probabilistic (cumulative probability) rows
+    timing_values = df.index.get_level_values(timing_level)
+    extreme = (
+        pd.Series(timing_values.asi8)
+        .groupby(level_codes(df.index, [event_level, "source"]))
+        .transform(agg)
+        .to_numpy()
+    )
+    return df[timing_values.asi8 == extreme]
 
 
 def upsample_event_start(
@@ -81,6 +93,12 @@ def upsample_event_start(
     # Ensure MultiIndex and event_start is first
     if df.index.names[0] != "event_start":
         raise KeyError("event_start must be the first index level.")
+
+    # Special case: upsampling to instantaneous events (output_resolution == 0)
+    # In this case, we cannot create multiple time points within an event,
+    # so we just return the data as-is (with the understanding that timedelta(0) represents instantaneous events)
+    if output_resolution == timedelta(0):
+        return df.copy()
 
     # Compute upsampling factor
     factor = int(input_resolution / output_resolution)
@@ -285,7 +303,7 @@ def beliefs_long_to_wide(df: "classes.BeliefsDataFrame") -> "classes.BeliefsData
     )
 
     # Optionally label columns explicitly (use the cp as suffix)
-    df_wide.columns = [f"event_value_{cp:g}" for cp in df_wide.columns]
+    df_wide.columns = ["event_value_{:g}".format(cp) for cp in df_wide.columns]
 
     return df_wide
 
@@ -362,12 +380,17 @@ def join_beliefs(
         # )  # Todo: allow customisation for aggregating event values
     else:
         # Create new BeliefsDataFrame with upsampled event_start
-        if input_resolution % output_resolution != timedelta():
+        if output_resolution == timedelta(0):
+            # Special case: upsampling to instantaneous events
+            # Expand each event into multiple instantaneous moments
+            df = upsample_event_start(df, output_resolution, input_resolution)
+        elif input_resolution % output_resolution != timedelta():
             raise NotImplementedError(
                 "Cannot upsample from resolution %s to %s."
                 % (input_resolution, output_resolution)
             )
-        df = upsample_event_start(df, output_resolution, input_resolution)
+        else:
+            df = upsample_event_start(df, output_resolution, input_resolution)
     return df
 
 
@@ -754,6 +777,40 @@ def read_csv(  # noqa C901
     elif round_event_start:
         df["event_start"] = df["event_start"].dt.round(sensor.event_resolution)
 
+    # Drop exact duplicate rows (same event_start, value, ...)
+    df = df.drop_duplicates()
+
+    # Check for irregular event_start intervals for non-instantaneous sensors
+    event_starts = pd.Series(df["event_start"].unique())
+
+    # Only check if we have at least 3 rows to compare intervals
+    if len(event_starts) > 2 and sensor.event_resolution != timedelta(0):
+        diffs = pd.to_datetime(event_starts).diff().dropna()
+
+        if not diffs.empty:
+            # Most common time step
+            mode_diff = diffs.mode().iloc[0]
+
+            # Allow gaps that are integer multiples of the base step
+            multiples = diffs / mode_diff
+
+            # floating precision safety
+            is_integer_multiple = (multiples.round(6) % 1) == 0
+
+            irregular = diffs[~is_integer_multiple]
+
+            if not irregular.empty:
+                # Just show the first problematic start to keep error readable
+                first_problematic_start = event_starts.loc[irregular.index[0]]
+
+                raise ValueError(
+                    "Could not infer a regular event frequency from the data. "
+                    f"Most common frequency: {mode_diff}. "
+                    f"Number of irregular intervals: {len(irregular)}. "
+                    "First irregular event start: "
+                    f"{first_problematic_start}."
+                )
+
     # Construct BeliefsDataFrame
     bdf = classes.BeliefsDataFrame(df, sensor=sensor)
 
@@ -987,6 +1044,52 @@ def extreme_timedeltas_not_equal(
     return td_a != td_b
 
 
+# Resampling methods that derive a property of each period of events, so they set the event resolution to the period
+PERIOD_RESAMPLING_METHODS = (
+    "mean",
+    "max",
+    "min",
+    "median",
+    "count",
+    "nunique",
+    "first",
+    "last",
+    "ohlc",
+    "prod",
+    "size",
+    "sem",
+    "std",
+    "sum",
+    "var",
+    "quantile",
+)
+# Resampling methods that derive intermediate events, so they leave the event resolution unaffected
+INTERMEDIATE_RESAMPLING_METHODS = (
+    "asfreq",
+    "interpolate",
+    "ffill",
+    "bfill",
+    "pad",
+    "backfill",
+    "nearest",
+)
+
+
+def resampling_method_updates_event_resolution(method: str) -> bool:
+    """Tell whether resampling with the given method changes the event resolution to the resampling period.
+
+    Methods that derive a property of a period of events (typically used for downsampling) update the event resolution.
+    Methods that derive intermediate events (typically used for upsampling) leave it unaffected.
+    """
+    if method in PERIOD_RESAMPLING_METHODS:
+        return True
+    if method in INTERMEDIATE_RESAMPLING_METHODS:
+        return False
+    raise NotImplementedError(
+        f"Please file a GitHub ticket for timely-beliefs to support the '{method}' method."
+    )
+
+
 def resample_instantaneous_events(
     df: pd.DataFrame | "classes.BeliefsDataFrame",
     resolution: timedelta,
@@ -994,6 +1097,10 @@ def resample_instantaneous_events(
     dropna: bool = True,
 ) -> pd.DataFrame | "classes.BeliefsDataFrame":
     """Resample data representing instantaneous events.
+
+    Requires instantaneous data, where `df.event_resolution` (or `df.sensor.event_resolution`) equals `timedelta(0)`.
+    Raises `ValueError` if a non-zero event resolution is encountered,
+    and `NotImplementedError` for a resampling method that is not supported.
 
     Updates the event frequency of the resulting data frame, and possibly also its event resolution.
     The event resolution is only updated if the resampling method computes a characteristic of a period of events,
@@ -1006,9 +1113,25 @@ def resample_instantaneous_events(
     This is done to keep the data frequency in step with midnight in the sensor's timezone.
     """
 
+    sensor = getattr(df, "sensor", None)
+    event_resolution = getattr(df, "event_resolution", None)
+    if event_resolution is None and sensor is not None:
+        event_resolution = getattr(sensor, "event_resolution", None)
+    if event_resolution is not None and event_resolution != timedelta(0):
+        raise ValueError(
+            f"resample_instantaneous_events only supports instantaneous data (event_resolution == timedelta(0)), but received event_resolution of {event_resolution}."
+        )
+
     # Default resampling method for instantaneous sensors
     if method is None:
         method = "asfreq"
+    updates_event_resolution = resampling_method_updates_event_resolution(method)
+
+    if df.empty:
+        resampled_df = df.copy()
+        if updates_event_resolution:
+            resampled_df.event_resolution = resolution
+        return resampled_df
 
     # Use event_start as the only index level
     index_levels = df.index.names
@@ -1033,7 +1156,7 @@ def resample_instantaneous_events(
             # As a backup, use the original timezone from the BeliefsDataFrame's sensor
             resampled_df_timezone = resampled_df_offset.tz_convert(df.sensor.timezone)
         else:
-            ValueError("Missing original timezone.")
+            raise ValueError("Missing original timezone.")
         # See which resampled rows still fall in the given offset, in this timezone
         resampled_df_timezone = resampled_df_timezone[
             resampled_df_timezone.index.map(lambda x: x.utcoffset()) == offset
@@ -1049,45 +1172,8 @@ def resample_instantaneous_events(
     resampled_df["event_start"] = resampled_df.index
     resampled_df = resampled_df.set_index(index_levels)
 
-    if method in (
-        "mean",
-        "max",
-        "min",
-        "median",
-        "count",
-        "nunique",
-        "first",
-        "last",
-        "ohlc",
-        "prod",
-        "size",
-        "sem",
-        "std",
-        "sum",
-        "var",
-        "quantile",
-    ):
-        # These methods derive properties of a period of events.
-        # Therefore, the event resolution is updated.
-        # The methods are typically used for downsampling.
+    if updates_event_resolution:
         resampled_df.event_resolution = resolution
-    elif method in (
-        "asfreq",
-        "interpolate",
-        "ffill",
-        "bfill",
-        "pad",
-        "backfill",
-        "nearest",
-    ):
-        # These methods derive intermediate events.
-        # Therefore, the event resolution is unaffected.
-        # The methods are typically used for upsampling.
-        pass
-    else:
-        raise NotImplementedError(
-            f"Please file a GitHub ticket for timely-beliefs to support the '{method}' method."
-        )
 
     if dropna:
         return resampled_df.dropna()
@@ -1147,6 +1233,7 @@ def upsample_beliefs_data_frame(
     event_resolution: timedelta,
     keep_nan_values: bool = False,
     boundary_policy: str = "first",
+    method: Literal["mean", "sum"] = "mean",
 ) -> "classes.BeliefsDataFrame":
     """Because simply doing df.resample().ffill() does not correctly resample the last event in the data frame.
 
@@ -1155,6 +1242,8 @@ def upsample_beliefs_data_frame(
     :param keep_nan_values:     If True, place back resampled NaN values. Drops NaN values by default.
     :param boundary_policy:     When upsampling to instantaneous events,
                                 take the 'max', 'min' or 'first' value at event boundaries.
+    :param method:              If 'mean', we upsample by forward filling.
+                                If 'sum', we upsample by splitting evenly.
     """
     if df.empty:
         df.event_resolution = event_resolution
@@ -1224,15 +1313,23 @@ def upsample_beliefs_data_frame(
         levels_to_reset = [lvl for lvl in index_levels if lvl != "event_start"]
         df = df.reset_index(level=levels_to_reset)
     df = df.reindex(new_index)
-    df = df.ffill(
-        limit=math.ceil(resample_ratio) - 1 if resample_ratio > 1 else None,
-    )
+    if method == "mean":
+        df = df.ffill(
+            limit=math.ceil(resample_ratio) - 1 if resample_ratio > 1 else None,
+        )
+    elif method == "sum":
+        df = df.ffill(
+            limit=math.ceil(resample_ratio) - 1 if resample_ratio > 1 else None,
+        )
+        df["event_value"] /= resample_ratio
+    else:
+        raise ValueError(f"Unsupported resampling method '{method}'.")
     df = df.dropna()
     if isinstance(df, classes.BeliefsDataFrame):
         df = df.set_index(levels_to_reset, append=True)
     if keep_nan_values:
         # place back original NaN values
-        df = df.replace(unique_event_value_not_in_df, np.NaN)
+        df = df.replace(unique_event_value_not_in_df, np.nan)
     df.event_resolution = event_resolution
     return df
 

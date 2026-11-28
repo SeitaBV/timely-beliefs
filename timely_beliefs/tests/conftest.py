@@ -4,15 +4,23 @@ from datetime import datetime, timedelta
 
 import pytest
 from pytz import utc
+from sqlalchemy import text
 
 from timely_beliefs import DBBeliefSource, DBSensor, DBTimedBelief
 from timely_beliefs.db_base import Base
 from timely_beliefs.sensors.func_store.knowledge_horizons import (
     at_date,
+    ex_ante,
     ex_post,
     x_days_ago_at_y_oclock,
 )
 from timely_beliefs.tests import engine, session
+from timely_beliefs.tests.mview import (
+    CREATE_INDEXES_SQL,
+    CREATE_MVIEW_SQL,
+    DROP_MVIEW_SQL,
+    REFRESH_MVIEW_SQL,
+)
 
 collect_ignore_glob = []
 if sys.version_info[0] == 3 and sys.version_info[1] == 6:
@@ -43,7 +51,40 @@ def db():
     # Explicitly close DB connection
     session.close()
 
+    # Defensive cleanup for optional mviews
+    if engine.name != "sqlite":
+        with engine.begin() as conn:
+            conn.execute(text(DROP_MVIEW_SQL))
+
     Base.metadata.drop_all(engine)
+
+
+@pytest.fixture(autouse=True)
+def most_recent_beliefs_mview(db, request):
+    """Create a materialized view if the use_mview fixture is used."""
+    if "use_mview" not in request.fixturenames:
+        return
+
+    if engine.name == "sqlite":
+        pytest.skip("SQLite does not support materialized views")
+
+    conn = session.connection()
+
+    # Defensive cleanup (helps when re-running locally)
+    conn.execute(text(DROP_MVIEW_SQL))
+
+    conn.execute(text(CREATE_MVIEW_SQL))
+    conn.execute(text(CREATE_INDEXES_SQL))
+
+
+@pytest.fixture
+def refresh_mview(db):
+    def _refresh():
+        # Make sure pending beliefs are inserted before the view scans the beliefs table
+        session.flush()
+        session.execute(text(REFRESH_MVIEW_SQL))
+
+    return _refresh
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -101,6 +142,27 @@ def create_ex_post_physics_sensor(name: str) -> DBSensor:
         knowledge_horizon=(
             ex_post,
             dict(event_resolution=timedelta(minutes=15), ex_post_horizon=timedelta(0)),
+        ),
+    )
+    session.add(sensor)
+    session.flush()
+    return sensor
+
+
+@pytest.fixture(scope="function", autouse=False)
+def ex_ante_physics_sensor(db):
+    """Define an ex-ante physics sensor."""
+    return create_ex_ante_physics_sensor("ex-ante sensor")
+
+
+def create_ex_ante_physics_sensor(name: str) -> DBSensor:
+    """Define sensor for physical events known before the fact (ex ante)."""
+    sensor = DBSensor(
+        name=name,
+        event_resolution=timedelta(minutes=15),
+        knowledge_horizon=(
+            ex_ante,
+            dict(ex_ante_horizon=timedelta(0)),
         ),
     )
     session.add(sensor)
