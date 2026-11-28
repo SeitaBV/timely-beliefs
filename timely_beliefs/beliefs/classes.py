@@ -3018,7 +3018,7 @@ def _as_copy_value(value):
         # An interval literal, rather than str(timedelta), whose "1 day, 2:00:00" form
         # PostgreSQL does not accept. Formatted as days and HH:MM:SS.ffffff via integer
         # division to preserve microsecond resolution and negative signs without
-        # exceeding 32-bit integer limits on single interval fields in PostgreSQL <= 14.
+        # exceeding 32-bit integer limits on single interval fields in PostgreSQL <= 14 (#261).
         total_us = value // timedelta(microseconds=1)
         sign = "-" if total_us < 0 else ""
         days, rest = divmod(abs(total_us), 86_400_000_000)

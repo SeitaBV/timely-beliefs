@@ -224,7 +224,7 @@ def test_copy_handles_microsecond_horizons(time_slot_sensor, test_source_a):
 def test_copy_handles_large_and_negative_horizons(
     time_slot_sensor, test_source_a, horizon
 ):
-    """Belief horizons longer than ~35 minutes must not overflow PostgreSQL 12's interval parser (#261)."""
+    """Belief horizons longer than ~35 minutes must not overflow PostgreSQL <= 14's interval parser (#261)."""
     DBTimedBelief.add_to_session(
         session,
         frame_of(time_slot_sensor, test_source_a, belief_horizon=horizon),
@@ -237,7 +237,7 @@ def test_copy_handles_large_and_negative_horizons(
 
 
 def test_as_copy_value_interval_formatting():
-    """Intervals are formatted as days and HH:MM:SS.ffffff to prevent overflow on PostgreSQL 12 (#261)."""
+    """Intervals are formatted as days and HH:MM:SS.ffffff to prevent overflow on PostgreSQL <= 14 (#261)."""
     assert classes._as_copy_value(timedelta(0)) == "00:00:00.000000"
     assert classes._as_copy_value(timedelta(hours=2)) == "02:00:00.000000"
     assert classes._as_copy_value(timedelta(hours=-2)) == "-02:00:00.000000"
