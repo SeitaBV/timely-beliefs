@@ -165,3 +165,27 @@ here, we assume a hypothetical custom class `Country` is referenced from the `DB
         custom_filter_criteria=[DBLocatedSensor.country_id == Country.id],
         custom_join_targets=[Country],
     )
+
+To search the beliefs of several sensors at once, use `search_session_multi`.
+It takes the same arguments as `search_session`, but a list of sensors (or sensor ids) instead of one sensor,
+and returns a list with one `BeliefsDataFrame` per sensor, in the order of the given sensors.
+Each frame is the same as what `search_session` returns for that sensor alone:
+
+    from datetime import datetime, timezone
+    from timely_beliefs import DBTimedBelief
+
+    bdfs = DBTimedBelief.search_session_multi(
+        session=session,
+        sensors=[sensor_a, sensor_b, sensor_c],
+        event_starts_after=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        event_ends_before=datetime(2026, 1, 2, tzinfo=timezone.utc),
+    )
+    for sensor, bdf in zip([sensor_a, sensor_b, sensor_c], bdfs):
+        ...
+
+The point is fewer database round trips: sensors share a query when the filters do not depend on how they differ.
+Without event or belief time filters, all sensors share one query.
+Filters on the event end (`event_ends_after`, `event_starts_before` and `event_ends_before`) split the sensors by event resolution,
+and belief time filters (`beliefs_after` and `beliefs_before`) split them by knowledge horizon.
+With `most_recent_only`, or with `most_recent_beliefs_only` and `most_recent_events_only` together for a single source,
+each sensor still gets a query of its own.
