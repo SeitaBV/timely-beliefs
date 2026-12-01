@@ -509,12 +509,17 @@ def compute_accuracy_scores(
         columns={"crps": "mae"}
     )  # Technically, we have yet to take the mean
     if lite_metrics is False:
-        df_scores["mape"] = (df_scores["mae"] / df_scores["reference_value"]).replace(
+        abs_reference_value = df_scores["reference_value"].abs()
+        df_scores["mape"] = (df_scores["mae"] / abs_reference_value).replace(
             [np.inf, -np.inf], np.nan
+        )
+        df_scores["_abs_reference_value"] = abs_reference_value.where(
+            df_scores["mae"].notna()
         )
     df_scores = df_scores.groupby(level=["source"], group_keys=False).mean()
     if lite_metrics is False:
-        df_scores["wape"] = (df_scores["mae"] / df_scores["reference_value"]).replace(
+        abs_reference_mean = df_scores.pop("_abs_reference_value")
+        df_scores["wape"] = (df_scores["mae"] / abs_reference_mean).replace(
             [np.inf, -np.inf], np.nan
         )
 

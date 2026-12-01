@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from pytz import utc
 
-from timely_beliefs import BeliefsDataFrame
+from timely_beliefs import BeliefsDataFrame, BeliefSource, Sensor, TimedBelief
 from timely_beliefs.beliefs.probabilistic_utils import (
     crps_ensemble,
     interpret_complete_cdf,
@@ -187,3 +187,57 @@ def test_partial_cdf():
     )
     assert equal_lists(cdf_p, [1])
     assert equal_lists(cdf_v, [10])
+
+
+@pytest.mark.parametrize(
+    "references, forecasts, expected_mae, expected_mape, expected_wape, expected_ref",
+    [
+        ([-100.0, -100.0], [-50.0, -50.0], 50.0, 0.5, 0.5, -100.0),
+        ([-100.0, 100.0], [-50.0, 50.0], 50.0, 0.5, 0.5, 0.0),
+        ([-100.0, 300.0], [-50.0, 200.0], 75.0, 5 / 12, 0.375, 100.0),
+        ([300.0, 100.0], [np.nan, 50.0], 50.0, 0.5, 0.5, 200.0),
+    ],
+)
+def test_mape_and_wape_with_signed_or_partial_references(
+    references, forecasts, expected_mae, expected_mape, expected_wape, expected_ref
+):
+    """MAPE and WAPE should divide by absolute reference values over scored events."""
+    sensor = Sensor("price", event_resolution=timedelta(hours=1))
+    truth_source = BeliefSource("actual")
+    forecast_source = BeliefSource("forecast")
+    t0 = datetime(2024, 1, 1, 0, tzinfo=utc)
+
+    beliefs = []
+    for i, (ref_val, fcst_val) in enumerate(zip(references, forecasts, strict=True)):
+        event_start = t0 + timedelta(hours=i)
+        beliefs.append(
+            TimedBelief(
+                sensor,
+                truth_source,
+                ref_val,
+                event_start=event_start,
+                belief_horizon=timedelta(0),
+            )
+        )
+        beliefs.append(
+            TimedBelief(
+                sensor,
+                forecast_source,
+                fcst_val,
+                event_start=event_start,
+                belief_horizon=timedelta(hours=1),
+            )
+        )
+
+    df = BeliefsDataFrame(beliefs)
+    scores = df.rolling_viewpoint_accuracy(
+        timedelta(hours=1), reference_source=truth_source
+    )
+    assert isinstance(scores, BeliefsDataFrame)
+    assert scores.sensor == sensor
+    assert list(scores.columns) == ["reference_value", "mae", "mape", "wape"]
+    row = scores.loc[forecast_source]
+    assert row["mae"] == pytest.approx(expected_mae)
+    assert row["mape"] == pytest.approx(expected_mape)
+    assert row["wape"] == pytest.approx(expected_wape)
+    assert row["reference_value"] == pytest.approx(expected_ref)
