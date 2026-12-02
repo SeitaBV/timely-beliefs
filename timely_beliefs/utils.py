@@ -143,6 +143,18 @@ def all_of_type(seq: Sequence, element_type) -> bool:
     return True
 
 
+def move_columns_into_index(df: pd.DataFrame, columns: list[str]):
+    """Set the given columns as the index levels of df itself, like set_index(columns, inplace=True) did.
+
+    Pandas deprecates set_index(inplace=True) (PDEP-8),
+    and code that must update a given frame (such as an __init__) cannot use the copy set_index returns.
+    """
+    index = pd.MultiIndex.from_frame(df[columns])
+    for column in columns:
+        del df[column]
+    df.index = index
+
+
 def replace_multi_index_level(
     df: "classes.BeliefsDataFrame",  # noqa: F821
     level: str,
