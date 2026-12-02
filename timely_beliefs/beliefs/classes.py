@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 import numpy as np
 import pandas as pd
 import pytz
+from pandas.core.generic import NDFrame
 from pandas.core.groupby import DataFrameGroupBy
 from pandas.util._decorators import cache_readonly
 from sqlalchemy import (
@@ -1282,6 +1283,16 @@ class DBTimedBelief(Base, TimedBeliefDBMixin):
         Base.__init__(self)
 
 
+def _metadata_carried_by(other: NDFrame, metadata: list[str]) -> list[str]:
+    """Select the metadata names that other carries, so __finalize__ does not overwrite metadata with None.
+
+    Like pandas' own __finalize__, we only inherit metadata that the other object declares.
+    Since pandas 3, binary operations also finalize their result with the other operand,
+    which may be a plain pandas object, for example one wrapping a constant.
+    """
+    return [name for name in metadata if name in getattr(other, "_metadata", [])]
+
+
 class BeliefsSeries(pd.Series):
     """Just for slicing, to keep around the metadata."""
 
@@ -1335,7 +1346,9 @@ class BeliefsSeries(pd.Series):
 
     def __finalize__(self, other, method=None, **kwargs):
         """Propagate metadata from other to self."""
-        for name in self._metadata:
+        if not isinstance(other, NDFrame):
+            return self
+        for name in _metadata_carried_by(other, self._metadata):
             object.__setattr__(self, name, getattr(other, name, None))
         if hasattr(other, "name"):
             object.__setattr__(self, "name", getattr(other, "name"))
@@ -1469,8 +1482,8 @@ class BeliefsDataFrame(pd.DataFrame):
         elif method == "concat":
             for name in self._metadata:
                 object.__setattr__(self, name, getattr(other.objs[0], name, None))
-        else:
-            for name in self._metadata:
+        elif isinstance(other, NDFrame):
+            for name in _metadata_carried_by(other, self._metadata):
                 object.__setattr__(self, name, getattr(other, name, None))
         return self
 
@@ -1483,6 +1496,14 @@ class BeliefsDataFrame(pd.DataFrame):
         if name in self._metadata and "_item_cache" in self.__dict__:
             self._clear_item_cache()
         super().__setattr__(name, value)
+
+    def _update_inplace(self, result, *args, **kwargs) -> None:
+        """Clear our cached properties, such as probabilistic_depth_per_belief, after an inplace operation.
+
+        Pandas 2 cleared them itself, but pandas 3 no longer does.
+        """
+        super()._update_inplace(result, *args, **kwargs)
+        self.__dict__.get("_cache", {}).clear()
 
     def __init__(  # noqa: C901 todo: refactor, e.g. by detecting initialization method
         self, *args, **kwargs
@@ -1583,7 +1604,7 @@ class BeliefsDataFrame(pd.DataFrame):
                 args[0] = args[0].to_frame(name="event_value")
                 if isinstance(args[0].index, pd.DatetimeIndex) and event_start is None:
                     args[0].index.name = "event_start"
-                    args[0].reset_index(inplace=True)
+                    args[0] = args[0].reset_index()
                 args = tuple(args)
             elif len(args) > 0 and isinstance(args[0], pd.DataFrame):
                 # Avoid inplace operations on the input DataFrame
@@ -1663,7 +1684,9 @@ class BeliefsDataFrame(pd.DataFrame):
                         "event_end" if index == "event_start" else index
                         for index in indices
                     ]
-                self.set_index(indices, inplace=True)
+                # An __init__ cannot replace self, so move the columns into the index ourselves,
+                # since pandas deprecates set_index(inplace=True) (PDEP-8)
+                tb_utils.move_columns_into_index(self, indices)
                 source_level = self.index.levels[self.index.names.index("source")]
                 if isinstance(source_level, pd.CategoricalIndex):
                     # Keep the source level an object Index,
@@ -1773,8 +1796,8 @@ class BeliefsDataFrame(pd.DataFrame):
     def set_event_value_from_source(
         self, reference_source: BeliefSource
     ) -> "BeliefsDataFrame":
-        return self.groupby(level=["event_start"], group_keys=False).apply(
-            lambda x: x.groupby(level=["source"], group_keys=False).pipe(
+        return self.groupby(level="event_start", group_keys=False).apply(
+            lambda x: x.groupby(level="source", group_keys=False).pipe(
                 probabilistic_utils.set_truth, reference_source
             )
         )
@@ -1813,11 +1836,14 @@ class BeliefsDataFrame(pd.DataFrame):
         elif len(unique_event_starts) == 2:
             # Pandas cannot infer an event frequency, but we can (try)
             return abs(unique_event_starts[-1] - unique_event_starts[0])
+        frequency = tb_utils.infer_frequency(unique_event_starts)
+        if frequency is None:
+            return None
         try:
-            return pd.Timedelta(pd.infer_freq(unique_event_starts))
-        except ValueError as exc:
-            if str(exc) == "unit abbreviation w/o a number":
-                return pd.Timedelta(f"1{pd.infer_freq(unique_event_starts)}")
+            return pd.Timedelta(frequency)
+        except ValueError:
+            # A frequency without a fixed duration, such as a month
+            return None
 
     @property
     def most_common_event_frequency(self) -> timedelta:
@@ -2411,7 +2437,7 @@ class BeliefsDataFrame(pd.DataFrame):
                     resolution=df.event_resolution,
                 )
             )
-            df = df.resample(df.event_resolution).mean()
+            df = df.resample(tb_utils.resolution_to_offset(df.event_resolution)).mean()
 
             # todo: if forecaster does not handle missing values, impute intermediate missing values and forecast trailing missing values
 
@@ -2888,7 +2914,8 @@ def set_columns_and_indices_for_empty_frame(df, columns, indices, default_types)
         elif default_types[col] in (int, float):
             df[col] = pd.to_numeric(df[col])
 
-    df.set_index(indices, inplace=True)  # todo: pandas GH30517
+    # Update the caller's frame, as set_index(inplace=True) did before pandas deprecated it (PDEP-8)
+    tb_utils.move_columns_into_index(df, indices)  # todo: pandas GH30517
 
 
 def assign_sensor_and_event_resolution(df, sensor, event_resolution):
@@ -2932,7 +2959,10 @@ def downsample_beliefs_data_frame(
             getattr(
                 df.reset_index(level=levels_to_reset)[col]
                 .to_frame()
-                .resample(event_resolution, origin="start"),
+                .resample(
+                    tb_utils.resolution_to_offset(event_resolution),
+                    origin="start",
+                ),
                 att,
             )()
             for col, att in col_att_dict.items()
@@ -2970,7 +3000,19 @@ class _CsvRows(io.TextIOBase):
     """
 
     def __init__(self, frame: pd.DataFrame, columns: list[str]):
-        self._rows = frame[columns].itertuples(index=False, name=None)
+        frame = frame[columns]
+        for column in columns:
+            if isinstance(frame[column].dtype, pd.StringDtype):
+                # A text column marks a missing value as NaN (pandas 3's default str dtype) or as pd.NA,
+                # so turn both into None: in a text column, they stand for NULL rather than for a NaN float.
+                frame = frame.assign(
+                    **{
+                        column: frame[column]
+                        .astype(object)
+                        .where(frame[column].notna(), None)
+                    }
+                )
+        self._rows = frame.itertuples(index=False, name=None)
         self._buffer = io.StringIO()
         self._writer = csv.writer(self._buffer, lineterminator="\n")
         self._pending = ""

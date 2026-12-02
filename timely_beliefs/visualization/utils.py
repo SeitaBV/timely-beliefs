@@ -71,9 +71,10 @@ def plot(
             event_value_range[-1] = bdf["event_value"].max()
         event_value_range = tuple(event_value_range)
 
-    plottable_df = plottable_df.groupby(
-        ["event_start", "source"], group_keys=False
-    ).apply(
+    # Select all columns explicitly, because pandas 3 leaves the grouping columns out of each group passed to apply
+    plottable_df = plottable_df.groupby(["event_start", "source"], group_keys=False)[
+        list(plottable_df.columns)
+    ].apply(
         lambda x: align_belief_horizons(x, unique_belief_horizons)
     )  # Propagate beliefs so that each event has the same set of unique belief horizons
     max_absolute_error = plottable_df["mae"].max() if show_accuracy is True else None

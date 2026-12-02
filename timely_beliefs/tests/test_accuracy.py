@@ -348,7 +348,7 @@ def test_crps_skill_score_deterministic(lite_metrics):
 
 
 @pytest.mark.xfail(
-    version.parse(pd.__version__) >= version.parse("2.3"),
+    version.parse("2.3") <= version.parse(pd.__version__) < version.parse("3"),
     raises=AttributeError,
     reason="With pandas 2.3, set_reference_values() leaves an object belief_time level when sources hold beliefs"
     " at different horizons, which select_most_recent_belief() cannot handle (Index has no asi8).",

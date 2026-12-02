@@ -198,13 +198,8 @@ def test_query_belief_by_belief_time(
     assert len(bdf) == expected_length
 
     if expected_length == 1:
-        # By calling a pandas Series for its values we lose the timezone (a pandas bug still present in version 0.23.4)
-        # This next test warns us when it has been fixed (if it fails, just replace != with ==).
-        assert bdf.knowledge_times.values[0] != datetime(2018, 1, 1, 11, 0, tzinfo=utc)
-        # And this test is just a workaround to test what we wanted to test.
-        assert pd.Timestamp(bdf.knowledge_times.values[0]) == pd.Timestamp(
-            datetime(2018, 1, 1, 11, 0)
-        )
+        # Index the DatetimeIndex itself, because its .values drop the timezone
+        assert bdf.knowledge_times[0] == datetime(2018, 1, 1, 11, 0, tzinfo=utc)
 
 
 @pytest.mark.parametrize("use_mview", [False, True])

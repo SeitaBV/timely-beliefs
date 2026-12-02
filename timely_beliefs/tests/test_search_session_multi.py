@@ -398,7 +398,9 @@ def test_search_compares_sources_once_per_source(instantaneous_sensor, monkeypat
 
     monkeypatch.setattr(DBBeliefSource, "__lt__", counting_lt)
     df = DBTimedBelief.search_session(session, instantaneous_sensor)
-    assert comparisons[0] < 20
+    # A fixed number of comparisons, whatever the number of rows (600 here):
+    # 8 under pandas 2, and 20 under pandas 3, which also compares them to validate the categories and index levels.
+    assert comparisons[0] < 30
     source_level = df.index.levels[df.index.names.index("source")]
     assert list(source_level) == sorted(sources)
     assert df.index.is_monotonic_increasing

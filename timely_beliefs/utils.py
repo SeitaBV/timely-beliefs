@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Sequence
 
 import pandas as pd
+from pandas.tseries.frequencies import to_offset
 
 
 def parse_timedelta_like(
@@ -103,12 +104,55 @@ def enforce_tz(
     return dt
 
 
+def resolution_to_offset(
+    resolution: timedelta | pd.Timedelta,
+) -> timedelta | pd.Timedelta | pd.offsets.Day:
+    """Turn a resolution into the offset that pandas steps by when resampling, grouping or building date ranges, counting whole days as calendar days.
+
+    Pandas 3 reads a timedelta of a whole number of days as a fixed number of 24 hours,
+    so days would no longer start at midnight after a DST transition.
+    Pandas 2 read such a timedelta as calendar days, and so does a Day offset in either version.
+    Until a resolution can tell a nominal day from 24 hours (see #141), every whole number of days counts as calendar days.
+    """
+    td = pd.Timedelta(resolution)
+    if td.days > 0 and td == pd.Timedelta(days=td.days):
+        return pd.offsets.Day(td.days)
+    return resolution
+
+
+def infer_frequency(index: pd.DatetimeIndex) -> pd.DateOffset | None:
+    """Infer the frequency of a DatetimeIndex as an offset, or return None if it cannot be inferred.
+
+    Pandas 3.1 warns that pd.infer_freq will return an offset instead of a string,
+    so we opt in to that behaviour where pandas offers it, and convert the string where it does not.
+    """
+    try:
+        with pd.option_context("future.infer_freq_returns_offset", True):
+            frequency = pd.infer_freq(index)
+    except (AttributeError, KeyError):
+        # The option does not exist before pandas 3.1, whose OptionError subclasses both of these
+        frequency = pd.infer_freq(index)
+    return to_offset(frequency) if frequency is not None else None
+
+
 def all_of_type(seq: Sequence, element_type) -> bool:
     """Return true if all elements in sequence are of the same type."""
     for item in seq:
         if type(item) != element_type:
             return False
     return True
+
+
+def move_columns_into_index(df: pd.DataFrame, columns: list[str]):
+    """Set the given columns as the index levels of df itself, like set_index(columns, inplace=True) did.
+
+    Pandas deprecates set_index(inplace=True) (PDEP-8),
+    and code that must update a given frame (such as an __init__) cannot use the copy set_index returns.
+    """
+    index = pd.MultiIndex.from_frame(df[columns])
+    for column in columns:
+        del df[column]
+    df.index = index
 
 
 def replace_multi_index_level(

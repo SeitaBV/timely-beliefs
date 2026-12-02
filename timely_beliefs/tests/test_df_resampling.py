@@ -170,9 +170,9 @@ def test_downsample_twice_upsample_once(df_4323):
     assert (
         df.index.get_level_values(level="event_start").nunique() == 1
     )  # All events fall within the same day
-    assert pd.Timestamp(
-        df.index.get_level_values(level="event_start").values.tolist()[0]
-    ) == pd.Timestamp(datetime(2000, 1, 3, 9))
+    assert df.index.get_level_values(level="event_start")[0] == pd.Timestamp(
+        datetime(2000, 1, 3, 9), tz="utc"
+    )
     assert (
         len(df.index) == 6
     )  # 2 sources each having 3 deterministic beliefs about 1 event
@@ -236,6 +236,43 @@ def test_upsample_probabilistic(df_4323, test_source_a: BeliefSource):
     )["event_value"].values.tolist()[0:9] == [0, 1, 2, 0, 1, 2, 0, 1, 2]
 
 
+def test_upsample_beliefs_of_different_probabilistic_depth():
+    """Upsampling adds no cumulative probabilities to a belief that did not have them.
+
+    Here, a probabilistic and a deterministic belief are held about the same event.
+    """
+    sensor = Sensor("price", event_resolution=timedelta(hours=1))
+    source = BeliefSource("ENTSO-E")
+    event_start = datetime(2021, 3, 28, 16, tzinfo=pytz.utc)
+    beliefs = [
+        TimedBelief(
+            sensor=sensor,
+            source=source,
+            event_start=event_start,
+            belief_time=datetime(2021, 3, 27, 9, tzinfo=pytz.utc),
+            cumulative_probability=cp,
+            event_value=value,
+        )
+        for cp, value in ((0.2, 20.0), (0.5, 21.0))
+    ] + [
+        TimedBelief(
+            sensor=sensor,
+            source=source,
+            event_start=event_start,
+            belief_time=datetime(2021, 3, 27, 11, tzinfo=pytz.utc),
+            cumulative_probability=0.5,
+            event_value=21.0,
+        )
+    ]
+    df = BeliefsDataFrame(beliefs).resample_events(timedelta(minutes=30))
+    assert len(df) == 2 * 3  # 2 half-hours, each with the 3 original rows
+    later_belief = df.xs(
+        datetime(2021, 3, 27, 11, tzinfo=pytz.utc), level="belief_time"
+    )
+    assert set(later_belief.index.get_level_values("cumulative_probability")) == {0.5}
+    assert not df["event_value"].isna().any()
+
+
 def test_downsample_probabilistic(df_4323, test_source_a: BeliefSource):
     """Test downsampling probabilistic beliefs."""
     df = df_4323
@@ -282,6 +319,8 @@ def test_rolling_horizon_probabilistic(df_4323):
     )  # 4 events, 1 belief, 2 sources and 3 probabilistic values
 
 
+# This test drops rows inplace on purpose, which pandas 3.1 deprecates (PDEP-8)
+@pytest.mark.filterwarnings("ignore:The inplace keyword")
 def test_percentages_and_accuracy_of_probabilistic_model(df_4323: BeliefsDataFrame):
     df = df_4323
     assert df.lineage.number_of_probabilistic_beliefs == 24

@@ -330,3 +330,20 @@ def test_resample_instantaneous_events_rejects_unsupported_method(periods):
     df = pd.DataFrame(list(range(periods)), index=index, columns=["event_value"])
     with pytest.raises(NotImplementedError, match="'bogus' method"):
         resample_instantaneous_events(df, timedelta(hours=2), method="bogus")
+
+
+def test_initialize_index_steps_by_calendar_days_across_dst():
+    """A daily index starts each event at local midnight, also on the 25-hour day that daylight saving time ends."""
+    from datetime import datetime
+
+    import pytz
+
+    from timely_beliefs.beliefs.utils import initialize_index
+
+    amsterdam = pytz.timezone("Europe/Amsterdam")
+    index = initialize_index(
+        start=amsterdam.localize(datetime(2026, 10, 24)),
+        end=amsterdam.localize(datetime(2026, 10, 28)),
+        resolution=timedelta(days=1),
+    )
+    assert [(t.day, t.hour) for t in index] == [(24, 0), (25, 0), (26, 0), (27, 0)]

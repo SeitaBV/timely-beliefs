@@ -329,6 +329,8 @@ def beliefs_wide_to_long(
         df_wide[value_cols]
         .rename(columns=dict(zip(value_cols, cps)))
         .stack()  # stack cps into a new level
+        # Drop the cps a belief does not have, which pandas 3's stack no longer drops by itself
+        .dropna()
         .rename("event_value")
         .to_frame()
     )
@@ -365,7 +367,10 @@ def join_beliefs(
             )
         df = df.groupby(
             [
-                pd.Grouper(freq=output_resolution, level="event_start"),
+                pd.Grouper(
+                    freq=tb_utils.resolution_to_offset(output_resolution),
+                    level="event_start",
+                ),
                 "belief_time",
                 "source",
             ],
@@ -533,7 +538,7 @@ def compute_accuracy_scores(
     df_scores["abs_reference_value"] = abs_reference_value.where(
         df_scores["mae"].notna()
     )
-    df_scores = df_scores.groupby(level=["source"], group_keys=False).mean()
+    df_scores = df_scores.groupby(level="source", group_keys=False).mean()
     if lite_metrics is False:
         abs_reference_mean = df_scores.pop("abs_reference_value")
         df_scores["wape"] = (df_scores["mae"] / abs_reference_mean).replace(
@@ -918,9 +923,11 @@ def fill_in_sources(
         if look_up_sources is not None:
             source_names = df["source"].unique()
             look_up_source_names = [source.name for source in look_up_sources]
-            for source_name in source_names:
-                source = look_up_sources[look_up_source_names.index(source_name)]
-                df["source"].replace(source_name, source, inplace=True)
+            sources_by_name = {
+                source_name: look_up_sources[look_up_source_names.index(source_name)]
+                for source_name in source_names
+            }
+            df["source"] = df["source"].map(sources_by_name)
         else:
             warnings.warn(
                 f"Sources are stored in {ext} file by their name or id. Please specify a list of BeliefSources for looking them up."
@@ -1015,11 +1022,13 @@ def resample_events(
     else:
         # Downsample by computing the mean event_value and max belief_time
         if "belief_time" in df.columns:
-            df = df.resample(sensor.event_resolution).agg(
-                {"event_value": np.mean, "belief_time": np.max}
-            )
+            df = df.resample(
+                tb_utils.resolution_to_offset(sensor.event_resolution)
+            ).agg({"event_value": np.mean, "belief_time": np.max})
         else:
-            df = df.resample(sensor.event_resolution).agg({"event_value": np.mean})
+            df = df.resample(
+                tb_utils.resolution_to_offset(sensor.event_resolution)
+            ).agg({"event_value": np.mean})
     return df.reset_index()
 
 
@@ -1064,7 +1073,7 @@ if version.parse(pd.__version__) >= version.parse("1.4.0"):
         return pd.date_range(
             start=start,
             end=end,
-            freq=resolution,
+            freq=tb_utils.resolution_to_offset(resolution),
             inclusive=inclusive,
             name="event_start",
         )
@@ -1222,7 +1231,7 @@ def resample_instantaneous_events(
 
     # If possible, infer missing frequency
     if resampled_df.index.freq is None and len(resampled_df) > 2:
-        resampled_df.index.freq = pd.infer_freq(resampled_df.index)
+        resampled_df.index.freq = tb_utils.infer_frequency(resampled_df.index)
 
     # Restore the original index levels
     resampled_df["event_start"] = resampled_df.index
