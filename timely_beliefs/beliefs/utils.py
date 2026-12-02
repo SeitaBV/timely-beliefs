@@ -482,7 +482,9 @@ def compute_accuracy_scores(
 
     For probabilistic forecasts, the MAE is computed as the Continuous Ranked Probability Score (CRPS),
     which is a generalisation of the MAE. Metrics similar to MAPE and WAPE are obtained by dividing the CRPS over
-    the reference observations or the average reference observation, respectively.
+    the absolute reference observations or the average absolute reference observation (of the events that were scored),
+    respectively.
+    The returned reference_value column stays signed (the mean of all events) and is not the WAPE denominator.
     For your convenience, hopefully, we left the column names unchanged.
     For probabilistic reference observations, the CRPS takes into account all possible outcomes.
     However, the MAPE and WAPE use the middle observation (cp=0.5) as their denominator.
