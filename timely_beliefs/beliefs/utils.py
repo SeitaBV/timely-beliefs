@@ -474,7 +474,9 @@ def load_time_series(
 
 
 def compute_accuracy_scores(
-    df: "classes.BeliefsDataFrame", lite_metrics: bool = False
+    df: "classes.BeliefsDataFrame",
+    lite_metrics: bool = False,
+    baseline_source: BeliefSource | None = None,
 ) -> "classes.BeliefsDataFrame":
     """Compute the following accuracy scores:
     - mean absolute error (mae)
@@ -495,6 +497,10 @@ def compute_accuracy_scores(
     With lite_metrics, the MAPE and WAPE are skipped, but their denominator is returned
     (abs_reference_value column: the mean expected absolute reference observation of the events that were scored),
     so callers can still compute the WAPE over several calls (as the accuracy chart does).
+
+    If a baseline source is given, also compute the CRPS skill score (crpss) of each source with respect to it:
+    crpss = 1 - CRPS / CRPS_baseline, see compute_skill_scores.
+    Without a baseline source, no crpss column is added.
     """
 
     # Todo: put back checks when BeliefsDataFrame validation works after an index level becomes an attribute
@@ -518,6 +524,8 @@ def compute_accuracy_scores(
         columns={"crps": "mae"}
     )  # Technically, we have yet to take the mean
     abs_reference_value = df_scores.pop("abs_reference_value")
+    if baseline_source is not None:
+        event_scores = df_scores["mae"].copy()
     if lite_metrics is False:
         df_scores["mape"] = (df_scores["mae"] / abs_reference_value).replace(
             [np.inf, -np.inf], np.nan
@@ -531,8 +539,49 @@ def compute_accuracy_scores(
         df_scores["wape"] = (df_scores["mae"] / abs_reference_mean).replace(
             [np.inf, -np.inf], np.nan
         )
+    if baseline_source is not None:
+        df_scores["crpss"] = compute_skill_scores(
+            event_scores, baseline_source
+        ).reindex(df_scores.index)
 
     return df_scores
+
+
+def compute_skill_scores(
+    event_scores: pd.Series, baseline_source: BeliefSource
+) -> pd.Series:
+    """Compute the CRPS skill score of each source with respect to a baseline source:
+
+        crpss = 1 - mean(CRPS) / mean(CRPS_baseline)
+
+    For deterministic beliefs, the CRPS equals the absolute error, so this is the MAE skill score.
+    A score of 1 is perfect, 0 means as good as the baseline and a negative score means worse than the baseline.
+    Unlike MAPE and WAPE, it does not divide by the reference values,
+    so it stays meaningful for references near zero or with mixed signs.
+
+    Each source is compared with the baseline over the events scored for both,
+    and the mean scores are divided (rather than averaging per-event ratios),
+    so a single event the baseline got exactly right cannot blow up the score.
+    The score is NaN where there is nothing to compare, or where the baseline is perfect (zero CRPS).
+
+    :param event_scores: CRPS (mae) per event and source, indexed by event_start and source
+    :param baseline_source: the source whose beliefs serve as the baseline forecast
+    :returns: Series with the skill score per source
+    """
+    scores = event_scores.unstack("source")
+    if baseline_source not in scores.columns:
+        return pd.Series(np.nan, index=scores.columns, name="crpss")
+    baseline = scores[baseline_source]
+    # Only compare events that were scored for both the source and the baseline
+    common = scores.notna() & baseline.notna().to_numpy()[:, None]
+    mean_scores = scores.where(common).mean()
+    mean_baseline_scores = (
+        pd.DataFrame({source: baseline for source in scores.columns})
+        .where(common)
+        .mean()
+    )
+    skill = 1 - mean_scores / mean_baseline_scores
+    return skill.replace([np.inf, -np.inf], np.nan).rename("crpss")
 
 
 def set_reference(

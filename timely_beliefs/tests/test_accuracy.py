@@ -2,7 +2,9 @@ from datetime import datetime, timedelta
 from statistics import NormalDist
 
 import numpy as np
+import pandas as pd
 import pytest
+from packaging import version
 from pytz import utc
 
 from timely_beliefs import BeliefsDataFrame, BeliefSource, Sensor, TimedBelief
@@ -241,6 +243,223 @@ def test_mape_and_wape_with_signed_or_partial_references(
     assert row["mape"] == pytest.approx(expected_mape)
     assert row["wape"] == pytest.approx(expected_wape)
     assert row["reference_value"] == pytest.approx(expected_ref)
+
+
+def _frame_with_truth_and_forecasts(
+    references: list[float], forecasts: dict[str, list]
+) -> tuple[BeliefsDataFrame, dict[str, BeliefSource]]:
+    """Build a frame with hourly observations by an "actual" source, and forecasts by other sources made 1 hour ahead.
+
+    Each forecast is either a number (deterministic), a list of (cumulative probability, value) tuples
+    (probabilistic) or NaN (missing).
+    """
+    sensor = Sensor("price", event_resolution=timedelta(hours=1))
+    sources = {name: BeliefSource(name) for name in ["actual", *forecasts]}
+    t0 = datetime(2024, 1, 1, 0, tzinfo=utc)
+    beliefs = []
+    for i, ref_val in enumerate(references):
+        event_start = t0 + timedelta(hours=i)
+        beliefs.append(
+            TimedBelief(
+                sensor,
+                sources["actual"],
+                ref_val,
+                event_start=event_start,
+                belief_horizon=timedelta(0),
+            )
+        )
+        for name, values in forecasts.items():
+            value = values[i]
+            if isinstance(value, list):
+                for cp, v in value:
+                    beliefs.append(
+                        TimedBelief(
+                            sensor,
+                            sources[name],
+                            v,
+                            event_start=event_start,
+                            belief_horizon=timedelta(hours=1),
+                            cumulative_probability=cp,
+                        )
+                    )
+            else:
+                beliefs.append(
+                    TimedBelief(
+                        sensor,
+                        sources[name],
+                        value,
+                        event_start=event_start,
+                        belief_horizon=timedelta(hours=1),
+                    )
+                )
+    return BeliefsDataFrame(beliefs), sources
+
+
+def test_crps_skill_score_is_only_added_with_a_baseline():
+    """Without a baseline source, the accuracy scores stay as they were."""
+    df, sources = _frame_with_truth_and_forecasts(
+        [100.0, 200.0], {"model": [90.0, 220.0], "baseline": [80.0, 160.0]}
+    )
+    scores = df.rolling_viewpoint_accuracy(
+        timedelta(hours=1), reference_source=sources["actual"]
+    )
+    assert list(scores.columns) == ["reference_value", "mae", "mape", "wape"]
+    scores = df.rolling_viewpoint_accuracy(
+        timedelta(hours=1), reference_source=sources["actual"], lite_metrics=True
+    )
+    assert list(scores.columns) == ["reference_value", "mae", "abs_reference_value"]
+
+
+@pytest.mark.parametrize("lite_metrics", [False, True])
+def test_crps_skill_score_deterministic(lite_metrics):
+    """For deterministic forecasts, the skill score is 1 - MAE / MAE_baseline, and the baseline itself scores 0."""
+    df, sources = _frame_with_truth_and_forecasts(
+        [100.0, 200.0, 300.0],
+        {"model": [90.0, 220.0, 300.0], "baseline": [80.0, 160.0, 330.0]},
+    )
+    scores = df.rolling_viewpoint_accuracy(
+        timedelta(hours=1),
+        reference_source=sources["actual"],
+        baseline_source=sources["baseline"],
+        lite_metrics=lite_metrics,
+    )
+    assert scores.columns[-1] == "crpss"
+    assert scores.loc[sources["model"], "mae"] == pytest.approx(10)
+    assert scores.loc[sources["baseline"], "mae"] == pytest.approx(30)
+    assert scores.loc[sources["model"], "crpss"] == pytest.approx(1 - 10 / 30)
+    assert scores.loc[sources["baseline"], "crpss"] == 0
+    # The observations were not yet known 1 hour ahead, so there is nothing to compare them with
+    assert np.isnan(scores.loc[sources["actual"], "crpss"])
+
+    # The same scores come out of accuracy()
+    other_scores = df.accuracy(
+        timedelta(hours=1),
+        reference_source=sources["actual"],
+        baseline_source=sources["baseline"],
+        lite_metrics=lite_metrics,
+    )
+    assert other_scores.loc[sources["model"], "crpss"] == pytest.approx(1 - 10 / 30)
+    by_horizon = df.accuracy(
+        reference_source=sources["actual"], baseline_source=sources["baseline"]
+    )
+    assert by_horizon.loc[
+        (timedelta(hours=1), sources["model"]), "crpss"
+    ] == pytest.approx(1 - 10 / 30)
+
+
+@pytest.mark.xfail(
+    version.parse(pd.__version__) >= version.parse("2.3"),
+    raises=AttributeError,
+    reason="With pandas 2.3, set_reference_values() leaves an object belief_time level when sources hold beliefs"
+    " at different horizons, which select_most_recent_belief() cannot handle (Index has no asi8).",
+)
+def test_crps_skill_score_fixed_viewpoint():
+    """The skill score also comes out of a fixed viewpoint."""
+    df, sources = _frame_with_truth_and_forecasts(
+        [100.0, 200.0, 300.0],
+        {"model": [90.0, 220.0, 300.0], "baseline": [80.0, 160.0, 330.0]},
+    )
+    scores = df.fixed_viewpoint_accuracy(
+        datetime(2024, 1, 1, 2, tzinfo=utc),
+        reference_source=sources["actual"],
+        baseline_source=sources["baseline"],
+    )
+    assert scores.loc[sources["model"], "crpss"] == pytest.approx(1 - 10 / 30)
+    assert scores.loc[sources["baseline"], "crpss"] == 0
+
+
+def test_crps_skill_score_with_references_near_zero():
+    """References near zero (and of mixed sign) make MAPE and WAPE explode, but leave the skill score meaningful."""
+    df, sources = _frame_with_truth_and_forecasts(
+        [0.001, -0.002, 0.0, 0.003],
+        {
+            "model": [1.001, -1.002, 1.0, -0.997],
+            "baseline": [2.001, -2.002, -2.0, 2.003],
+        },
+    )
+    scores = df.rolling_viewpoint_accuracy(
+        timedelta(hours=1),
+        reference_source=sources["actual"],
+        baseline_source=sources["baseline"],
+    )
+    assert scores.loc[sources["model"], "mae"] == pytest.approx(1)
+    assert scores.loc[sources["model"], "wape"] > 100
+    assert scores.loc[sources["model"], "crpss"] == pytest.approx(0.5)
+    assert scores.loc[sources["baseline"], "crpss"] == 0
+
+
+def test_crps_skill_score_probabilistic():
+    """For probabilistic forecasts, the skill score compares CRPS values,
+    so a sharper forecast around the truth beats a wider one with the same median."""
+    wide = [(0.1587, 80.0), (0.5, 100.0), (1, 120.0)]
+    sharp = [(0.1587, 95.0), (0.5, 100.0), (1, 105.0)]
+    df, sources = _frame_with_truth_and_forecasts(
+        [100.0, 100.0], {"model": [sharp, sharp], "baseline": [wide, wide]}
+    )
+    scores = df.rolling_viewpoint_accuracy(
+        timedelta(hours=1),
+        reference_source=sources["actual"],
+        baseline_source=sources["baseline"],
+    )
+    model_crps = scores.loc[sources["model"], "mae"]
+    baseline_crps = scores.loc[sources["baseline"], "mae"]
+    assert 0 < model_crps < baseline_crps
+    assert scores.loc[sources["model"], "crpss"] == pytest.approx(
+        1 - model_crps / baseline_crps
+    )
+    assert scores.loc[sources["model"], "crpss"] == pytest.approx(0.75)
+    assert scores.loc[sources["baseline"], "crpss"] == 0
+
+    # A deterministic forecast that is always right beats any probabilistic baseline
+    df, sources = _frame_with_truth_and_forecasts(
+        [100.0, 100.0], {"model": [100.0, 100.0], "baseline": [wide, wide]}
+    )
+    scores = df.rolling_viewpoint_accuracy(
+        timedelta(hours=1),
+        reference_source=sources["actual"],
+        baseline_source=sources["baseline"],
+    )
+    assert scores.loc[sources["model"], "crpss"] == 1
+
+
+def test_crps_skill_score_over_common_events():
+    """Each source is compared with the baseline over the events scored for both."""
+    df, sources = _frame_with_truth_and_forecasts(
+        [100.0, 200.0, 300.0],
+        {"model": [np.nan, 210.0, 310.0], "baseline": [400.0, 180.0, 280.0]},
+    )
+    scores = df.rolling_viewpoint_accuracy(
+        timedelta(hours=1),
+        reference_source=sources["actual"],
+        baseline_source=sources["baseline"],
+    )
+    # The baseline's large error on the first event does not count for the model, which skipped that event
+    assert scores.loc[sources["model"], "crpss"] == pytest.approx(1 - 10 / 20)
+    assert scores.loc[sources["baseline"], "crpss"] == 0
+
+
+def test_crps_skill_score_with_a_perfect_baseline():
+    """A perfect baseline (zero CRPS) leaves no room for skill, so the score is undefined."""
+    df, sources = _frame_with_truth_and_forecasts(
+        [100.0, 200.0], {"model": [90.0, 200.0], "baseline": [100.0, 200.0]}
+    )
+    scores = df.rolling_viewpoint_accuracy(
+        timedelta(hours=1),
+        reference_source=sources["actual"],
+        baseline_source=sources["baseline"],
+    )
+    assert np.isnan(scores.loc[sources["model"], "crpss"])
+    assert np.isnan(scores.loc[sources["baseline"], "crpss"])
+
+
+def test_crps_skill_score_needs_a_known_baseline_source():
+    df, sources = _frame_with_truth_and_forecasts([100.0], {"model": [90.0]})
+    with pytest.raises(ValueError, match="Baseline source"):
+        df.rolling_viewpoint_accuracy(
+            timedelta(hours=1),
+            reference_source=sources["actual"],
+            baseline_source=BeliefSource("unknown"),
+        )
 
 
 def _scores_against_probabilistic_reference(
