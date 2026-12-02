@@ -1486,6 +1486,14 @@ class BeliefsDataFrame(pd.DataFrame):
             self._clear_item_cache()
         super().__setattr__(name, value)
 
+    def _update_inplace(self, result, *args, **kwargs) -> None:
+        """Clear our cached properties, such as probabilistic_depth_per_belief, after an inplace operation.
+
+        Pandas 2 cleared them itself, but pandas 3 no longer does.
+        """
+        super()._update_inplace(result, *args, **kwargs)
+        self.__dict__.get("_cache", {}).clear()
+
     def __init__(  # noqa: C901 todo: refactor, e.g. by detecting initialization method
         self, *args, **kwargs
     ):
