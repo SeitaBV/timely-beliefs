@@ -5,6 +5,7 @@
 1. [Accuracy and error metrics](#accuracy-and-error-metrics)
 1. [Probabilistic forecasts](#probabilistic-forecasts)
 1. [Probabilistic reference](#probabilistic-reference)
+1. [Skill score](#skill-score)
 1. [References](#references)
 
 ## Accuracy and error metrics
@@ -41,6 +42,36 @@ the metrics names in the BeliefsDataFrame are the same regardless of whether the
 It is possible that the reference itself is a probabilistic belief rather than a deterministic belief.
 Our implementation of CRPS handles this case, too, by calculating the distance between the cumulative distribution functions of each forecast and reference [(Hans Hersbach, 2000)](#references).
 As the denominator for calculating MAPE and WAPE, we use the expected value of the probabilistic reference.
+
+## Skill score
+
+MAPE and WAPE divide by the reference values, so they lose their meaning when the reference is near zero or changes sign
+(as for prices, or the net load of a site with solar panels).
+A scale-free alternative that does not divide by the reference is the skill score,
+which instead compares the error of a forecast with the error of a baseline forecast.
+Pass a baseline source to get the CRPS skill score (`crpss`) of each source with respect to that source:
+
+    >>> df.rolling_viewpoint_accuracy(timedelta(hours=1), reference_source=actual, baseline_source=persistence)
+
+With CRPS being the generalisation of MAE (see above), the CRPS skill score is defined as:
+
+    crpss = 1 - CRPS / CRPS_baseline
+
+With this definition:
+
+- a skill of 1 denotes that all values are correct
+- a skill of 0 denotes that the values are as good as those of the baseline (so the baseline itself scores 0)
+- negative skill denotes that the values are worse than those of the baseline
+
+Some notes:
+
+- The `crpss` column is only added when a baseline source is given, so existing outputs stay the same.
+- The baseline is a source in the same BeliefsDataFrame, scored like any other source (with the same reference and at the same viewpoint).
+  Common choices for a baseline are a persistence forecast (the last observation known at the time of forecasting)
+  or a climatological forecast (the distribution of past observations); add their beliefs to the frame under a source of their own.
+- Each source is compared with the baseline over the events scored for both,
+  and the skill is computed from the mean scores rather than as a mean of per-event ratios.
+- If the baseline is perfect (its CRPS is zero), the skill score is undefined (NaN).
 
 ## References
 
