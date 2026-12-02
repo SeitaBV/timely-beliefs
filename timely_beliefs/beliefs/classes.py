@@ -1130,14 +1130,22 @@ class TimedBeliefDBMixin(TimedBelief):
         # the ORM's autoflush would otherwise have taken care of
         if session.autoflush:
             session.flush()
-        rows = session.connection().execute(q).fetchall()
+        # Fetch plain tuples from the driver's cursor: every column is a number (see above),
+        # so SQLAlchemy's Row objects would only add a Python object per row
+        result = session.connection().execute(q)
+        try:
+            rows = result.cursor.fetchall()
+        finally:
+            result.close()
         if not rows:
             return [BeliefsDataFrame(sensor=s) for s in sensors]
 
         # Read each column straight into a typed array, rather than transposing the
         # rows first, which would hold a second copy of the whole result in memory
         def column(i: int, dtype) -> np.ndarray:
-            return np.fromiter((row[i] for row in rows), dtype=dtype, count=len(rows))
+            return np.fromiter(
+                map(operator.itemgetter(i), rows), dtype=dtype, count=len(rows)
+            )
 
         df = pd.DataFrame(
             {
@@ -1160,9 +1168,12 @@ class TimedBeliefDBMixin(TimedBelief):
         # and BeliefsDataFrame only needs to handle the categories of a categorical column
         source_map = {source.id: source for source in sources}
         codes, unique_source_ids = pd.factorize(df.pop("source_id"))
+        categories = [source_map[source_id] for source_id in unique_source_ids]
+        # Put the categories in source order, so the source level of the index is sorted, too,
+        # and pandas can sort and check the index by its codes rather than comparing sources row by row
         df["source"] = pd.Categorical.from_codes(
-            codes, categories=[source_map[source_id] for source_id in unique_source_ids]
-        )
+            codes, categories=categories
+        ).reorder_categories(sorted(categories))
 
         def finish(sensor, df, belief_horizons) -> BeliefsDataFrame:
             """Turn the rows of one sensor into its BeliefsDataFrame."""
@@ -2459,12 +2470,19 @@ class BeliefsDataFrame(pd.DataFrame):
             return pd.concat([self, new_df])
         return new_df
 
+    def _check_baseline_source(self, baseline_source: BeliefSource | None):
+        if baseline_source is not None and baseline_source not in self.lineage.sources:
+            raise ValueError(
+                f"Baseline source {baseline_source} not found in BeliefsDataFrame."
+            )
+
     def accuracy(
         self,
         t: datetime | timedelta = None,
         reference_belief_horizon: timedelta = None,
         reference_source: BeliefSource = None,
         lite_metrics: bool = False,
+        baseline_source: BeliefSource = None,
     ) -> "BeliefsDataFrame":
         """Simply get the accuracy of beliefs about events, at a given time (pass a datetime), at a given horizon
         (pass a timedelta), or as a function of horizon (the default).
@@ -2476,6 +2494,7 @@ class BeliefsDataFrame(pd.DataFrame):
 
         By default, the mean absolute error (MAE), the mean absolute percentage error (MAPE) and
         the weighted absolute percentage error (WAPE) are returned.
+        Optionally, set a baseline source to also return the CRPS skill score (crpss) with respect to that source.
 
         For more options, use df.fixed_viewpoint_accuracy() or df.rolling_viewpoint_accuracy() instead.
 
@@ -2485,9 +2504,13 @@ class BeliefsDataFrame(pd.DataFrame):
         :param reference_source: optional BeliefSource to indicate that
                the accuracy should be determined with respect to the beliefs held by the given source
         :param lite_metrics: if True, skip calculation of MAPE and WAPE
+        :param baseline_source: optional BeliefSource whose beliefs serve as the baseline forecast,
+               to add the CRPS skill score (crpss) of each source with respect to it:
+               1 - CRPS / CRPS_baseline (1 is perfect, 0 is as good as the baseline, negative is worse)
         """
 
         df = self
+        df._check_baseline_source(baseline_source)
         if t is None:
             # Set reference values if needed
             if (
@@ -2502,7 +2525,11 @@ class BeliefsDataFrame(pd.DataFrame):
 
             return pd.concat(
                 [
-                    df.rolling_viewpoint_accuracy(h, lite_metrics=lite_metrics)
+                    df.rolling_viewpoint_accuracy(
+                        h,
+                        lite_metrics=lite_metrics,
+                        baseline_source=baseline_source,
+                    )
                     for h in df.lineage.belief_horizons
                 ],
                 keys=df.lineage.belief_horizons,
@@ -2511,11 +2538,17 @@ class BeliefsDataFrame(pd.DataFrame):
 
         elif isinstance(t, datetime):
             return df.fixed_viewpoint_accuracy(
-                t, reference_source=reference_source, lite_metrics=lite_metrics
+                t,
+                reference_source=reference_source,
+                lite_metrics=lite_metrics,
+                baseline_source=baseline_source,
             )
         elif isinstance(t, timedelta):
             return df.rolling_viewpoint_accuracy(
-                t, reference_source=reference_source, lite_metrics=lite_metrics
+                t,
+                reference_source=reference_source,
+                lite_metrics=lite_metrics,
+                baseline_source=baseline_source,
             )
 
     def fixed_viewpoint_accuracy(
@@ -2529,6 +2562,7 @@ class BeliefsDataFrame(pd.DataFrame):
         reference_belief_horizon: timedelta = None,
         reference_source: BeliefSource = None,
         lite_metrics: bool = False,
+        baseline_source: BeliefSource = None,
     ) -> "BeliefsDataFrame":
         """Get the accuracy of beliefs about events at a given time.
 
@@ -2545,6 +2579,7 @@ class BeliefsDataFrame(pd.DataFrame):
 
         By default, the mean absolute error (MAE), the mean absolute percentage error (MAPE) and
         the weighted absolute percentage error (WAPE) are returned.
+        Optionally, set a baseline source to also return the CRPS skill score (crpss) with respect to that source.
 
         :Example:
 
@@ -2579,9 +2614,13 @@ class BeliefsDataFrame(pd.DataFrame):
         :param reference_source: optional BeliefSource to indicate that
                the accuracy should be determined with respect to the beliefs held by the given source
         :param lite_metrics: if True, skip calculation of MAPE and WAPE
+        :param baseline_source: optional BeliefSource whose beliefs serve as the baseline forecast,
+               to add the CRPS skill score (crpss) of each source with respect to it:
+               1 - CRPS / CRPS_baseline (1 is perfect, 0 is as good as the baseline, negative is worse)
         :returns: BeliefsDataFrame with columns for mae, mape and wape (and optionally, the reference values), indexed by source only
         """
         df = self
+        df._check_baseline_source(baseline_source)
 
         # Set reference values if needed
         if (
@@ -2599,7 +2638,9 @@ class BeliefsDataFrame(pd.DataFrame):
         # Take a fixed viewpoint
         df = df.fixed_viewpoint(belief_time, belief_time_window)
 
-        return belief_utils.compute_accuracy_scores(df, lite_metrics=lite_metrics)
+        return belief_utils.compute_accuracy_scores(
+            df, lite_metrics=lite_metrics, baseline_source=baseline_source
+        )
 
     def rolling_viewpoint_accuracy(
         self,
@@ -2611,6 +2652,7 @@ class BeliefsDataFrame(pd.DataFrame):
         reference_belief_horizon: timedelta = None,
         reference_source: BeliefSource = None,
         lite_metrics: bool = False,
+        baseline_source: BeliefSource = None,
     ) -> "BeliefsDataFrame":
         """Get the accuracy of beliefs about events at a given horizon.
 
@@ -2627,6 +2669,7 @@ class BeliefsDataFrame(pd.DataFrame):
 
         By default, the mean absolute error (MAE), the mean absolute percentage error (MAPE) and
         the weighted absolute percentage error (WAPE) are returned.
+        Optionally, set a baseline source to also return the CRPS skill score (crpss) with respect to that source.
 
         :Example:
 
@@ -2649,8 +2692,12 @@ class BeliefsDataFrame(pd.DataFrame):
         :param reference_source: optional BeliefSource to indicate that
                the accuracy should be determined with respect to the beliefs held by the given source
         :param lite_metrics: if True, skip calculation of MAPE and WAPE
+        :param baseline_source: optional BeliefSource whose beliefs serve as the baseline forecast,
+               to add the CRPS skill score (crpss) of each source with respect to it:
+               1 - CRPS / CRPS_baseline (1 is perfect, 0 is as good as the baseline, negative is worse)
         """
         df = self
+        df._check_baseline_source(baseline_source)
 
         # Set reference values if needed
         if (
@@ -2666,7 +2713,9 @@ class BeliefsDataFrame(pd.DataFrame):
         # Take a rolling viewpoint
         df = df.rolling_viewpoint(belief_horizon, belief_horizon_window)
 
-        return belief_utils.compute_accuracy_scores(df, lite_metrics=lite_metrics)
+        return belief_utils.compute_accuracy_scores(
+            df, lite_metrics=lite_metrics, baseline_source=baseline_source
+        )
 
     def plot(
         self,
