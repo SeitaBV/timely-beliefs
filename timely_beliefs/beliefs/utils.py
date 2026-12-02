@@ -1351,28 +1351,39 @@ def drop_unchanged_beliefs(
     :param session:             if given (together with timed_belief_class), also compare with the beliefs stored for the frame's sensor,
                                 which is useful to prevent cluttering up a database with unchanged beliefs,
                                 and to prevent duplicate key violations when the same beliefs are saved again
-    :returns:                   the beliefs that are not unchanged, as rows of the given frame
+    :returns:                   the beliefs that are not unchanged, as rows of the given frame,
+                                with its index (index type and level order) and in its row order, also when the frame is empty
+    :raises ValueError:         if only one of timed_belief_class and session is given
     """
+    if (session is None) != (timed_belief_class is None):
+        raise ValueError(
+            "To compare with stored beliefs, pass both session and timed_belief_class; to compare within the frame only, pass neither."
+        )
     if bdf.empty:
         return bdf
-    ex_ante_bdf = bdf[bdf.belief_horizons > timedelta(0)]
-    ex_post_bdf = bdf[bdf.belief_horizons <= timedelta(0)]
-    if not ex_ante_bdf.empty and not ex_post_bdf.empty:
-        ex_ante_bdf = drop_unchanged_beliefs(
-            ex_ante_bdf, timed_belief_class=timed_belief_class, session=session
-        )
-        ex_post_bdf = drop_unchanged_beliefs(
-            ex_post_bdf, timed_belief_class=timed_belief_class, session=session
-        )
-        return pd.concat([ex_ante_bdf, ex_post_bdf])
+    is_ex_ante = np.asarray(bdf.belief_horizons > timedelta(0))
+    if is_ex_ante.all() or not is_ex_ante.any():
+        return bdf[_kept_rows(bdf, timed_belief_class, session)]
+    # Ex-ante and ex-post beliefs are compared separately; the kept rows of both stay in the frame's row order.
+    is_kept = np.zeros(len(bdf), dtype=bool)
+    for is_kind in (is_ex_ante, ~is_ex_ante):
+        is_kept[is_kind] = _kept_rows(bdf[is_kind], timed_belief_class, session)
+    return bdf[is_kept]
 
+
+def _kept_rows(
+    bdf: classes.BeliefsDataFrame,
+    timed_belief_class: type[classes.TimedBeliefDBMixin] | None,
+    session: Session | None,
+) -> np.ndarray:
+    """Which rows of bdf (all ex-ante or all ex-post beliefs) to keep, compared with the stored beliefs of the same kind, if a session is given."""
     bdf_db = None
     stored_sources = [
         source
         for source in bdf.lineage.sources
         if getattr(source, "id", None) is not None
     ]
-    if session is not None and timed_belief_class is not None and stored_sources:
+    if session is not None and stored_sources:
         # Look up the stored beliefs of the same kind (ex-ante or ex-post) and from the same sources,
         # so that each new belief can be compared with the one right before it.
         lookup = (
@@ -1389,7 +1400,7 @@ def drop_unchanged_beliefs(
             most_recent_beliefs_only=False,
             **lookup,
         )
-    return _drop_unchanged_beliefs_compared_to(bdf, bdf_db)
+    return _is_kept(bdf, bdf_db)
 
 
 def _drop_unchanged_beliefs_compared_to(
@@ -1397,6 +1408,19 @@ def _drop_unchanged_beliefs_compared_to(
     bdf_db: classes.BeliefsDataFrame | None,
 ) -> classes.BeliefsDataFrame:
     """Drop the beliefs in bdf that say the same as the belief right before them, among the beliefs in bdf and bdf_db together.
+
+    Returns rows of bdf, as given (see _is_kept).
+    """
+    if bdf.empty:
+        return bdf
+    return bdf[_is_kept(bdf, bdf_db)]
+
+
+def _is_kept(
+    bdf: classes.BeliefsDataFrame,
+    bdf_db: classes.BeliefsDataFrame | None,
+) -> np.ndarray:
+    """Which rows of bdf say something else than the belief right before them, among the beliefs in bdf and bdf_db together.
 
     Assumes either all ex-ante beliefs or all ex-post beliefs. Three cases are handled:
 
@@ -1407,19 +1431,14 @@ def _drop_unchanged_beliefs_compared_to(
     3. A repeated row: the same row occurs more than once in bdf, as when overlapping chunks are concatenated; it is kept once.
 
     Sources are compared by ID where they have one, because the frame's sources may be detached copies of the stored ones.
+    Either frame may be indexed by belief time or by belief horizon, with its levels in any order;
+    the result is a boolean mask over the rows of bdf, in its row order, so the frame's index needs no conversion.
     """
-    if bdf.empty:
-        return bdf
-    bdf = bdf.convert_index_from_belief_horizon_to_time().reorder_levels(
-        ["event_start", "belief_time", "source", "cumulative_probability"]
-    )
     rows = _belief_keys_per_row(bdf)
     repeated = rows.duplicated().to_numpy()
     new = _beliefs_as_distributions(rows[~repeated])
     if bdf_db is not None and not bdf_db.empty:
-        stored = _beliefs_as_distributions(
-            _belief_keys_per_row(bdf_db.convert_index_from_belief_horizon_to_time())
-        )
+        stored = _beliefs_as_distributions(_belief_keys_per_row(bdf_db))
         # Only the events and sources in bdf matter.
         stored = stored[
             stored["event_start"].isin(new["event_start"])
@@ -1439,12 +1458,12 @@ def _drop_unchanged_beliefs_compared_to(
     unchanged = sequence["distribution"] == previous
     kept = sequence[sequence["is_new"] & ~unchanged]
 
-    # Keep every row of each kept belief, once, selecting rows of the original frame so that its metadata stays intact.
+    # Keep every row of each kept belief, once.
     belief_keys = ["event_start", "source_id", "belief_time"]
     is_kept = pd.MultiIndex.from_frame(rows[belief_keys]).isin(
         pd.MultiIndex.from_frame(kept[belief_keys])
     )
-    return bdf[is_kept & ~repeated]
+    return is_kept & ~repeated
 
 
 def _source_keys(index: pd.MultiIndex) -> np.ndarray:
@@ -1470,15 +1489,15 @@ def _source_keys(index: pd.MultiIndex) -> np.ndarray:
 def _belief_keys_per_row(bdf: classes.BeliefsDataFrame) -> pd.DataFrame:
     """The event start, source key, belief time, cumulative probability and value of each row, in the frame's row order.
 
-    Expects a frame indexed by belief time.
+    Works for a frame indexed by belief time or by belief horizon, with its levels in any order.
     Times are given in UTC, so that keys from frames in different time zones line up:
     a time in the hour that a clock change repeats equals its UTC instant, but hashes differently (PEP 495 leaves fold out of the hash).
     """
     return pd.DataFrame(
         {
-            "event_start": bdf.index.get_level_values("event_start").tz_convert("UTC"),
+            "event_start": pd.DatetimeIndex(bdf.event_starts).tz_convert("UTC"),
             "source_id": _source_keys(bdf.index),
-            "belief_time": bdf.index.get_level_values("belief_time").tz_convert("UTC"),
+            "belief_time": pd.DatetimeIndex(bdf.belief_times).tz_convert("UTC"),
             "cumulative_probability": bdf.index.get_level_values(
                 "cumulative_probability"
             ),

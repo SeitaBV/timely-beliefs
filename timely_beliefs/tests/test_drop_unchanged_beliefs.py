@@ -520,3 +520,62 @@ def test_db_another_sources_beliefs_do_not_count(sensor_and_source, test_source_
     save(frame(sensor, test_source_b, [("00:00", 10.0)], by_horizon=False))
     save(frame(sensor, source, [("01:00", 10.0)], by_horizon=False))
     assert stored(sensor) == [("00:00", 10.0), ("01:00", 10.0)]
+
+
+@pytest.mark.parametrize(
+    "by_horizon", [False, True], ids=["by-belief-time", "by-horizon"]
+)
+@pytest.mark.parametrize(
+    "level_order",
+    [
+        CANONICAL_ORDER,
+        ["event_start", "belief_time", "cumulative_probability", "source"],
+    ],
+    ids=["canonical", "non-canonical"],
+)
+def test_the_frame_comes_back_indexed_and_ordered_as_given(by_horizon, level_order):
+    """The kept rows come back as rows of the given frame: same index type, level order and row order, also for a mixed or empty frame."""
+    bdf = _beliefs(
+        [
+            (1, 3, A, 0.5, 2.0),  # ex-post: kept
+            (
+                0,
+                -1,
+                A,
+                0.5,
+                1.0,
+            ),  # ex-ante, same as the belief right before it: dropped
+            (0, -2, A, 0.5, 1.0),  # ex-ante: kept
+            (0, 2, A, 0.5, 1.0),  # ex-post: kept (compared with ex-post beliefs only)
+            (1, 0, A, 0.5, 2.0),  # ex-ante: kept
+        ]
+    ).reorder_levels(level_order)
+    if by_horizon:
+        bdf = bdf.convert_index_from_belief_time_to_horizon()
+    # Put the rows in an order of our own, with ex-post rows first, as the frame may have been sorted on construction.
+    order = [(1, 3), (0, -1), (0, -2), (0, 2), (1, 0)]
+    position = {
+        ((es - _T0) // pd.Timedelta(hours=1), (bt - _T0) // pd.Timedelta(hours=1)): i
+        for i, (es, bt) in enumerate(zip(bdf.event_starts, bdf.belief_times))
+    }
+    bdf = bdf.iloc[[position[key] for key in order]]
+    assert bdf.belief_horizons[0] <= pd.Timedelta(0), "the frame starts ex-post"
+
+    result = drop_unchanged_beliefs(bdf)
+    expected = bdf.iloc[[0, 2, 3, 4]]
+    assert list(result.index.names) == list(bdf.index.names)
+    assert result.index.equals(expected.index)
+    assert result["event_value"].tolist() == expected["event_value"].tolist()
+
+    empty = drop_unchanged_beliefs(bdf.iloc[0:0])
+    assert empty.empty
+    assert list(empty.index.names) == list(bdf.index.names)
+
+
+def test_a_session_without_a_belief_class_is_refused():
+    """A session alone would silently skip the stored beliefs, so it is refused, as is a belief class alone."""
+    bdf = _beliefs([(0, -1, A, 0.5, 1.0)])
+    with pytest.raises(ValueError):
+        drop_unchanged_beliefs(bdf, session=session)
+    with pytest.raises(ValueError):
+        drop_unchanged_beliefs(bdf, timed_belief_class=DBTimedBelief)
