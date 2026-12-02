@@ -32,7 +32,7 @@ With this definition:
 
 The previous metrics (MAE, MAPE and WAPE) are technically not defined for probabilistic beliefs.
 However, there is a straightforward generalisation of MAE called the Continuous Ranked Probability Score (CRPS), which is used instead.
-The other metrics follow by dividing over the deterministic reference value.
+The other metrics follow by dividing over the absolute (deterministic) reference value.
 For simplicity in usage of the `timely-beliefs` package,
 the metrics names in the BeliefsDataFrame are the same regardless of whether the beliefs are deterministic or probabilistic.
 
@@ -40,7 +40,13 @@ the metrics names in the BeliefsDataFrame are the same regardless of whether the
 
 It is possible that the reference itself is a probabilistic belief rather than a deterministic belief.
 Our implementation of CRPS handles this case, too, by calculating the distance between the cumulative distribution functions of each forecast and reference [(Hans Hersbach, 2000)](#references).
-As the denominator for calculating MAPE and WAPE, we use the expected value of the probabilistic reference.
+As the denominator for calculating MAPE and WAPE, we use the expected absolute value of the probabilistic reference, E|Y| = Σ p<sub>i</sub> |y<sub>i</sub>|,
+which generalises the absolute reference value |y| in the same way as the CRPS generalises the absolute error.
+For a deterministic reference, it is simply |y|.
+Unlike the absolute value of the reference's median, it does not vanish (or nearly vanish) for a reference distribution that straddles zero:
+for example, -100, 0 or +100 with probabilities 25%, 50% and 25% gives E|Y| = 50, whereas its median is 0.
+E|Y| is only zero if the whole reference distribution lies at zero.
+The `reference_value` column still shows the reference's median.
 
 ## References
 

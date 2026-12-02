@@ -132,3 +132,46 @@ def test_chart_accuracy_with_signed_reference_values(prices):
             ).loc[forecast_source]
             assert 1 - table["wape"] == pytest.approx(1 - 0.1 * h)
             assert accuracy[(h - 1) * 60.0] == pytest.approx(1 - 0.1 * h)
+
+
+def test_chart_accuracy_with_probabilistic_reference_values():
+    """The chart's accuracy (1-WAPE) should divide by the expected absolute reference value E|Y|,
+    as compute_accuracy_scores does, also for a probabilistic reference straddling zero (with its median at 0).
+    """
+    sensor = Sensor("price", event_resolution=timedelta(hours=1))
+    truth_source = BeliefSource("actual")
+    forecast_source = BeliefSource("forecast")
+    t0 = datetime(2024, 1, 1, 0, tzinfo=utc)
+    reference = [(-100.0, 0.25), (0.0, 0.75), (100.0, 1.0)]
+    beliefs = []
+    for i in range(2):
+        for h in range(3):
+            kwargs = dict(
+                event_start=t0 + timedelta(hours=i), belief_horizon=timedelta(hours=h)
+            )
+            for value, cp in reference:
+                beliefs.append(
+                    TimedBelief(
+                        sensor, truth_source, value, cumulative_probability=cp, **kwargs
+                    )
+                )
+            beliefs.append(TimedBelief(sensor, forecast_source, 10.0 * h, **kwargs))
+    df = BeliefsDataFrame(beliefs)
+
+    spec = df.plot(show_accuracy=True, reference_source=truth_source).to_dict()
+    (data,) = spec["datasets"].values()
+    layers = _accuracy_layers(spec)
+    assert layers
+    for layer in layers:
+        rows = _apply_accuracy_transforms(layer["transform"], data)
+        accuracy = {
+            r["belief_horizon"]: r["accuracy"]
+            for r in rows
+            if r["source"] == str(forecast_source)
+        }
+        for h in (1, 2):
+            table = df.rolling_viewpoint_accuracy(
+                timedelta(hours=h), reference_source=truth_source
+            ).loc[forecast_source]
+            assert table["reference_value"] == 0  # the median would not do
+            assert accuracy[(h - 1) * 60.0] == pytest.approx(1 - table["wape"])

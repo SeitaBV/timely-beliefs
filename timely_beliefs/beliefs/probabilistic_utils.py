@@ -437,6 +437,9 @@ def calculate_crps(df: "classes.BeliefsDataFrame") -> "classes.BeliefsDataFrame"
     forecast (event_value column) and observation (reference_value column).
     This function supports a probabilistic observation, too.
 
+    Besides the score (crps column), it returns the middle observation (reference_value column)
+    and the expected absolute observation E|Y| (abs_reference_value column), which equals |y| for a deterministic observation.
+
     References
     ----------
     Hans Hersbach. Decomposition of the Continuous Ranked Probability Score for Ensemble Prediction Systems
@@ -463,6 +466,7 @@ def calculate_crps(df: "classes.BeliefsDataFrame") -> "classes.BeliefsDataFrame"
     # Check if we have both a forecast and an observation
     if pdf_p_forecast.size == 0 or pdf_p_observation.size == 0:
         crps = np.nan
+        abs_reference_value = np.nan
     else:
         cdf_p_observation = pdf_p_observation.cumsum()
         cdf_p_forecast = pdf_p_forecast.cumsum()
@@ -493,9 +497,15 @@ def calculate_crps(df: "classes.BeliefsDataFrame") -> "classes.BeliefsDataFrame"
         # Calculate the weighted sum of scores over all possible outcomes for the observation.
         crps = np.dot(crpss, pdf_p_observation)
 
-    # List the middle observation as the reference for determining percentage scores
+        # The expected absolute observation E|Y| generalises |y| (as the CRPS generalises the absolute error)
+        abs_reference_value = np.dot(np.abs(pdf_v_observation), pdf_p_observation)
+
+    # List the middle observation as the (signed) reference value
     df_score = get_median_belief(df_observation.to_frame())
     df_score = df_score.droplevel("cumulative_probability")
+
+    # Return the expected absolute observation, as the reference for determining percentage scores
+    df_score["abs_reference_value"] = abs_reference_value
 
     # And of course return the score as well
     df_score["crps"] = crps

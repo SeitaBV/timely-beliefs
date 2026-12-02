@@ -241,3 +241,116 @@ def test_mape_and_wape_with_signed_or_partial_references(
     assert row["mape"] == pytest.approx(expected_mape)
     assert row["wape"] == pytest.approx(expected_wape)
     assert row["reference_value"] == pytest.approx(expected_ref)
+
+
+def _scores_against_probabilistic_reference(
+    references, forecasts, lite_metrics=False
+) -> BeliefsDataFrame:
+    """Score forecasts against references, both given as one list of (value, cumulative probability) pairs per event."""
+    sensor = Sensor("price", event_resolution=timedelta(hours=1))
+    truth_source = BeliefSource("actual")
+    forecast_source = BeliefSource("forecast")
+    t0 = datetime(2024, 1, 1, 0, tzinfo=utc)
+
+    beliefs = []
+    for i, (reference, forecast) in enumerate(zip(references, forecasts, strict=True)):
+        event_start = t0 + timedelta(hours=i)
+        for source, distribution, horizon in (
+            (truth_source, reference, timedelta(0)),
+            (forecast_source, forecast, timedelta(hours=1)),
+        ):
+            for value, cp in distribution:
+                beliefs.append(
+                    TimedBelief(
+                        sensor,
+                        source,
+                        value,
+                        event_start=event_start,
+                        belief_horizon=horizon,
+                        cumulative_probability=cp,
+                    )
+                )
+    df = BeliefsDataFrame(beliefs)
+    scores = df.rolling_viewpoint_accuracy(
+        timedelta(hours=1), reference_source=truth_source, lite_metrics=lite_metrics
+    )
+    return scores.loc[forecast_source]
+
+
+# A reference distribution straddling zero, with its median at 0 and E|Y| = 0.25 * 100 + 0.5 * 0 + 0.25 * 100 = 50
+STRADDLING = [(-100.0, 0.25), (0.0, 0.75), (100.0, 1.0)]
+# A skewed reference distribution straddling zero, with its median at -10 and E|Y| = 0.5 * 10 + 0.5 * 200 = 105
+SKEWED = [(-10.0, 0.5), (200.0, 1.0)]
+
+
+@pytest.mark.parametrize(
+    "references, forecasts, expected_mae, expected_mape, expected_wape, expected_ref",
+    [
+        # CRPS of 50 against the straddling reference is 0.25 * 150 + 0.5 * 50 + 0.25 * 50 = 75.
+        # Dividing by |median| = 0 would leave MAPE and WAPE undefined; dividing by E|Y| = 50 gives 1.5.
+        ([STRADDLING], [[(50.0, 0.5)]], 75.0, 1.5, 1.5, 0.0),
+        # CRPS of 50 against the skewed reference is 0.5 * 60 + 0.5 * 150 = 105.
+        # Dividing by |median| = 10 would give 10.5; dividing by E|Y| = 105 gives 1.
+        ([SKEWED], [[(50.0, 0.5)]], 105.0, 1.0, 1.0, -10.0),
+        # Mixed with a deterministic reference (|y| = 100, error 50):
+        # MAPE is the mean of 1.5 and 0.5, WAPE is the mean CRPS (75 + 50) / 2 over the mean E|Y| (50 + 100) / 2.
+        (
+            [STRADDLING, [(100.0, 0.5)]],
+            [[(50.0, 0.5)], [(50.0, 0.5)]],
+            62.5,
+            1.0,
+            62.5 / 75,
+            50.0,
+        ),
+        # Only scored events count towards the WAPE denominator (no forecast value for the second event).
+        (
+            [STRADDLING, SKEWED],
+            [[(50.0, 0.5)], [(np.nan, 0.5)]],
+            75.0,
+            1.5,
+            1.5,
+            -5.0,
+        ),
+    ],
+)
+def test_mape_and_wape_with_probabilistic_references(
+    references, forecasts, expected_mae, expected_mape, expected_wape, expected_ref
+):
+    """For probabilistic references, MAPE and WAPE should divide by the expected absolute reference value E|Y|.
+
+    The reference_value column still holds the median of the reference.
+    """
+    row = _scores_against_probabilistic_reference(references, forecasts)
+    assert list(row.index) == ["reference_value", "mae", "mape", "wape"]
+    assert row["mae"] == pytest.approx(expected_mae)
+    assert row["mape"] == pytest.approx(expected_mape)
+    assert row["wape"] == pytest.approx(expected_wape)
+    assert row["reference_value"] == pytest.approx(expected_ref)
+
+
+@pytest.mark.parametrize(
+    "references, expected_mae",
+    [
+        # A deterministic reference: E|Y| = |y| = 100
+        ([(-100.0, 0.5)], 150.0),
+        # A probabilistic reference that does not straddle zero: E|Y| = |E[Y]| = 100
+        ([(-150.0, 0.5), (-50.0, 1.0)], 150.0),
+    ],
+)
+def test_expected_absolute_reference_value_without_straddling(references, expected_mae):
+    """Without straddling zero, E|Y| is the absolute value of the mean reference value."""
+    row = _scores_against_probabilistic_reference([references], [[(50.0, 0.5)]])
+    assert row["mae"] == pytest.approx(expected_mae)
+    assert row["mape"] == pytest.approx(expected_mae / 100)
+    assert row["wape"] == pytest.approx(expected_mae / 100)
+
+
+def test_lite_metrics_return_the_wape_denominator():
+    """With lite metrics, the WAPE denominator (mean E|Y| over scored events) is returned instead of MAPE and WAPE."""
+    row = _scores_against_probabilistic_reference(
+        [STRADDLING, [(100.0, 0.5)], SKEWED],
+        [[(50.0, 0.5)], [(50.0, 0.5)], [(np.nan, 0.5)]],
+        lite_metrics=True,
+    )
+    assert list(row.index) == ["reference_value", "mae", "abs_reference_value"]
+    assert row["abs_reference_value"] == pytest.approx((50 + 100) / 2)
