@@ -104,14 +104,15 @@ def enforce_tz(
     return dt
 
 
-def resolution_to_frequency(
+def resolution_to_offset(
     resolution: timedelta | pd.Timedelta,
 ) -> timedelta | pd.Timedelta | pd.offsets.Day:
-    """Turn a resolution into a frequency for resampling, grouping and date ranges, which counts whole days as calendar days.
+    """Turn a resolution into the offset that pandas steps by when resampling, grouping or building date ranges, counting whole days as calendar days.
 
     Pandas 3 reads a timedelta of a whole number of days as a fixed number of 24 hours,
     so days would no longer start at midnight after a DST transition.
     Pandas 2 read such a timedelta as calendar days, and so does a Day offset in either version.
+    Until a resolution can tell a nominal day from 24 hours (see #141), every whole number of days counts as calendar days.
     """
     td = pd.Timedelta(resolution)
     if td.days > 0 and td == pd.Timedelta(days=td.days):

@@ -368,7 +368,7 @@ def join_beliefs(
         df = df.groupby(
             [
                 pd.Grouper(
-                    freq=tb_utils.resolution_to_frequency(output_resolution),
+                    freq=tb_utils.resolution_to_offset(output_resolution),
                     level="event_start",
                 ),
                 "belief_time",
@@ -1023,11 +1023,11 @@ def resample_events(
         # Downsample by computing the mean event_value and max belief_time
         if "belief_time" in df.columns:
             df = df.resample(
-                tb_utils.resolution_to_frequency(sensor.event_resolution)
+                tb_utils.resolution_to_offset(sensor.event_resolution)
             ).agg({"event_value": np.mean, "belief_time": np.max})
         else:
             df = df.resample(
-                tb_utils.resolution_to_frequency(sensor.event_resolution)
+                tb_utils.resolution_to_offset(sensor.event_resolution)
             ).agg({"event_value": np.mean})
     return df.reset_index()
 
@@ -1073,7 +1073,7 @@ if version.parse(pd.__version__) >= version.parse("1.4.0"):
         return pd.date_range(
             start=start,
             end=end,
-            freq=tb_utils.resolution_to_frequency(resolution),
+            freq=tb_utils.resolution_to_offset(resolution),
             inclusive=inclusive,
             name="event_start",
         )

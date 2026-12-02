@@ -2436,9 +2436,7 @@ class BeliefsDataFrame(pd.DataFrame):
                     resolution=df.event_resolution,
                 )
             )
-            df = df.resample(
-                tb_utils.resolution_to_frequency(df.event_resolution)
-            ).mean()
+            df = df.resample(tb_utils.resolution_to_offset(df.event_resolution)).mean()
 
             # todo: if forecaster does not handle missing values, impute intermediate missing values and forecast trailing missing values
 
@@ -2961,7 +2959,7 @@ def downsample_beliefs_data_frame(
                 df.reset_index(level=levels_to_reset)[col]
                 .to_frame()
                 .resample(
-                    tb_utils.resolution_to_frequency(event_resolution),
+                    tb_utils.resolution_to_offset(event_resolution),
                     origin="start",
                 ),
                 att,
