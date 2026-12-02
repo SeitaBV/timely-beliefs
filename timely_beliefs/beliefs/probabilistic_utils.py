@@ -54,6 +54,10 @@ def interpret_complete_cdf(
     """
     # Todo: refactor, currently too many possible types of output
 
+    # Work on copies, because the probabilities may be a read-only view on a DataFrame's index (Copy-on-Write in pandas 3),
+    # and setting their last value in place would otherwise change that index, too.
+    cdfs_p = [np.array(cdf_p, dtype=float) for cdf_p in cdfs_p]
+
     if distribution is None:
         for cdf_p in cdfs_p:
             cdf_p[-1] = 1  # Last value is the highest
