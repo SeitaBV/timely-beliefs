@@ -1593,7 +1593,7 @@ class BeliefsDataFrame(pd.DataFrame):
                 args[0] = args[0].to_frame(name="event_value")
                 if isinstance(args[0].index, pd.DatetimeIndex) and event_start is None:
                     args[0].index.name = "event_start"
-                    args[0].reset_index(inplace=True)
+                    args[0] = args[0].reset_index()
                 args = tuple(args)
             elif len(args) > 0 and isinstance(args[0], pd.DataFrame):
                 # Avoid inplace operations on the input DataFrame
@@ -1673,7 +1673,8 @@ class BeliefsDataFrame(pd.DataFrame):
                         "event_end" if index == "event_start" else index
                         for index in indices
                     ]
-                self.set_index(indices, inplace=True)
+                # Pandas deprecated inplace=True (PDEP-8), and an __init__ cannot replace self
+                self._update_inplace(self.set_index(indices))
                 source_level = self.index.levels[self.index.names.index("source")]
                 if isinstance(source_level, pd.CategoricalIndex):
                     # Keep the source level an object Index,
@@ -1823,11 +1824,14 @@ class BeliefsDataFrame(pd.DataFrame):
         elif len(unique_event_starts) == 2:
             # Pandas cannot infer an event frequency, but we can (try)
             return abs(unique_event_starts[-1] - unique_event_starts[0])
+        frequency = tb_utils.infer_frequency(unique_event_starts)
+        if frequency is None:
+            return None
         try:
-            return pd.Timedelta(pd.infer_freq(unique_event_starts))
-        except ValueError as exc:
-            if str(exc) == "unit abbreviation w/o a number":
-                return pd.Timedelta(f"1{pd.infer_freq(unique_event_starts)}")
+            return pd.Timedelta(frequency)
+        except ValueError:
+            # A frequency without a fixed duration, such as a month
+            return None
 
     @property
     def most_common_event_frequency(self) -> timedelta:
@@ -2862,7 +2866,8 @@ def set_columns_and_indices_for_empty_frame(df, columns, indices, default_types)
         elif default_types[col] in (int, float):
             df[col] = pd.to_numeric(df[col])
 
-    df.set_index(indices, inplace=True)  # todo: pandas GH30517
+    # Update the caller's frame, as inplace=True did before pandas deprecated it (PDEP-8)
+    df._update_inplace(df.set_index(indices))  # todo: pandas GH30517
 
 
 def assign_sensor_and_event_resolution(df, sensor, event_resolution):

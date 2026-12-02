@@ -170,9 +170,9 @@ def test_downsample_twice_upsample_once(df_4323):
     assert (
         df.index.get_level_values(level="event_start").nunique() == 1
     )  # All events fall within the same day
-    assert pd.Timestamp(
-        df.index.get_level_values(level="event_start").values.tolist()[0]
-    ) == pd.Timestamp(datetime(2000, 1, 3, 9))
+    assert df.index.get_level_values(level="event_start")[0] == pd.Timestamp(
+        datetime(2000, 1, 3, 9), tz="utc"
+    )
     assert (
         len(df.index) == 6
     )  # 2 sources each having 3 deterministic beliefs about 1 event
@@ -282,6 +282,8 @@ def test_rolling_horizon_probabilistic(df_4323):
     )  # 4 events, 1 belief, 2 sources and 3 probabilistic values
 
 
+# This test drops rows inplace on purpose, which pandas 3.1 deprecates (PDEP-8)
+@pytest.mark.filterwarnings("ignore:The inplace keyword")
 def test_percentages_and_accuracy_of_probabilistic_model(df_4323: BeliefsDataFrame):
     df = df_4323
     assert df.lineage.number_of_probabilistic_beliefs == 24

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Sequence
 
 import pandas as pd
+from pandas.tseries.frequencies import to_offset
 
 
 def parse_timedelta_like(
@@ -116,6 +117,21 @@ def resolution_to_frequency(
     if td.days > 0 and td == pd.Timedelta(days=td.days):
         return pd.offsets.Day(td.days)
     return resolution
+
+
+def infer_frequency(index: pd.DatetimeIndex) -> pd.DateOffset | None:
+    """Infer the frequency of a DatetimeIndex as an offset, or return None if it cannot be inferred.
+
+    Pandas 3.1 warns that pd.infer_freq will return an offset instead of a string,
+    so we opt in to that behaviour where pandas offers it, and convert the string where it does not.
+    """
+    try:
+        with pd.option_context("future.infer_freq_returns_offset", True):
+            frequency = pd.infer_freq(index)
+    except (AttributeError, KeyError):
+        # The option does not exist before pandas 3.1, whose OptionError subclasses both of these
+        frequency = pd.infer_freq(index)
+    return to_offset(frequency) if frequency is not None else None
 
 
 def all_of_type(seq: Sequence, element_type) -> bool:

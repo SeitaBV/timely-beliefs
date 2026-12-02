@@ -1174,7 +1174,7 @@ def resample_instantaneous_events(
 
     # If possible, infer missing frequency
     if resampled_df.index.freq is None and len(resampled_df) > 2:
-        resampled_df.index.freq = pd.infer_freq(resampled_df.index)
+        resampled_df.index.freq = tb_utils.infer_frequency(resampled_df.index)
 
     # Restore the original index levels
     resampled_df["event_start"] = resampled_df.index
