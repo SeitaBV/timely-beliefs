@@ -179,9 +179,14 @@ def accuracy_vs_horizon_chart(
 ) -> alt.LayerChart:
     ha_chart = (
         base.mark_circle()
+        .transform_calculate(
+            # as in compute_accuracy_scores: divide by the absolute reference values,
+            # and only those of events that were scored
+            scored_abs_reference="isValid(datum.mae) ? abs(datum.reference_value) : null",
+        )
         .transform_joinaggregate(
             on_the_fly_mae="mean(mae)",
-            on_the_fly_reference="mean(reference_value)",
+            on_the_fly_reference="mean(scored_abs_reference)",
             groupby=["belief_horizon", "source"],
         )
         .transform_calculate(

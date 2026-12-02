@@ -24,9 +24,9 @@ For an intuitive representation of accuracy that works in many cases, we suggest
 With this definition:
 
 - 100% accuracy denotes that all values are correct
-- 50% accuracy denotes that, on average, the values are wrong by half of the reference value
-- 0% accuracy denotes that, on average, the values are wrong by exactly the reference value (i.e. zeros or twice the reference value)
-- negative accuracy denotes that, on average, the values are off-the-chart wrong (by more than the reference value itself)
+- 50% accuracy denotes that, on average, the values are wrong by half of the absolute reference value
+- 0% accuracy denotes that, on average, the values are wrong by exactly the absolute reference value (i.e. zeros or twice the reference value)
+- negative accuracy denotes that, on average, the values are off-the-chart wrong (by more than the absolute reference value itself)
 
 ## Probabilistic forecasts
 
