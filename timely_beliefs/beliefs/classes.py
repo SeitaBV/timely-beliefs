@@ -1684,8 +1684,9 @@ class BeliefsDataFrame(pd.DataFrame):
                         "event_end" if index == "event_start" else index
                         for index in indices
                     ]
-                # Pandas deprecated inplace=True (PDEP-8), and an __init__ cannot replace self
-                self._update_inplace(self.set_index(indices))
+                # An __init__ cannot replace self, so move the columns into the index ourselves,
+                # since pandas deprecates set_index(inplace=True) (PDEP-8)
+                _move_columns_into_index(self, indices)
                 source_level = self.index.levels[self.index.names.index("source")]
                 if isinstance(source_level, pd.CategoricalIndex):
                     # Keep the source level an object Index,
@@ -2913,8 +2914,20 @@ def set_columns_and_indices_for_empty_frame(df, columns, indices, default_types)
         elif default_types[col] in (int, float):
             df[col] = pd.to_numeric(df[col])
 
-    # Update the caller's frame, as inplace=True did before pandas deprecated it (PDEP-8)
-    df._update_inplace(df.set_index(indices))  # todo: pandas GH30517
+    # Update the caller's frame, as set_index(inplace=True) did before pandas deprecated it (PDEP-8)
+    _move_columns_into_index(df, indices)  # todo: pandas GH30517
+
+
+def _move_columns_into_index(df: pd.DataFrame, columns: list[str]):
+    """Set the given columns as the index levels of df itself, like set_index(columns, inplace=True) did.
+
+    Pandas deprecates set_index(inplace=True) (PDEP-8),
+    and code that must update a given frame (such as an __init__) cannot use the copy set_index returns.
+    """
+    index = pd.MultiIndex.from_frame(df[columns])
+    for column in columns:
+        del df[column]
+    df.index = index
 
 
 def assign_sensor_and_event_resolution(df, sensor, event_resolution):
