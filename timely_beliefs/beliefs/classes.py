@@ -1762,8 +1762,8 @@ class BeliefsDataFrame(pd.DataFrame):
     def set_event_value_from_source(
         self, reference_source: BeliefSource
     ) -> "BeliefsDataFrame":
-        return self.groupby(level=["event_start"], group_keys=False).apply(
-            lambda x: x.groupby(level=["source"], group_keys=False).pipe(
+        return self.groupby(level="event_start", group_keys=False).apply(
+            lambda x: x.groupby(level="source", group_keys=False).pipe(
                 probabilistic_utils.set_truth, reference_source
             )
         )

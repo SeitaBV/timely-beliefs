@@ -519,7 +519,7 @@ def compute_accuracy_scores(
         df_scores["_abs_reference_value"] = abs_reference_value.where(
             df_scores["mae"].notna()
         )
-    df_scores = df_scores.groupby(level=["source"], group_keys=False).mean()
+    df_scores = df_scores.groupby(level="source", group_keys=False).mean()
     if lite_metrics is False:
         abs_reference_mean = df_scores.pop("_abs_reference_value")
         df_scores["wape"] = (df_scores["mae"] / abs_reference_mean).replace(

@@ -121,7 +121,7 @@ def probabilistic_nan_mean(
         )
 
     # Extract the probabilistic values that will serve as marginal distributions
-    event_starts = df.groupby(["event_start"], group_keys=False).groups.keys()
+    event_starts = df.groupby("event_start", group_keys=False).groups.keys()
     cdf_v = []
     cdf_p = []
     for event_start in event_starts:
@@ -575,7 +575,7 @@ def get_mean_belief(
     """Convenience function to select the expected value.
     Assumes the data frame contains a single belief per event.
     """
-    event_starts = df.groupby(["event_start"]).groups.keys()
+    event_starts = df.groupby("event_start").groups.keys()
     cdf_v = []
     cdf_p = []
     for event_start in event_starts:
@@ -592,7 +592,7 @@ def get_mean_belief(
     cp_at_means = [cdf.computeCDF(mean) for cdf, mean in zip(cdfs, means)]
 
     # Convert from probabilistic to deterministic beliefs, assigning the mean
-    df = df.groupby(level=["event_start"], group_keys=False).apply(lambda x: x.head(1))
+    df = df.groupby(level="event_start", group_keys=False).apply(lambda x: x.head(1))
     df = tb_utils.replace_multi_index_level(
         df,
         "cumulative_probability",
