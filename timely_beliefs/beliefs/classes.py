@@ -1129,14 +1129,22 @@ class TimedBeliefDBMixin(TimedBelief):
         # the ORM's autoflush would otherwise have taken care of
         if session.autoflush:
             session.flush()
-        rows = session.connection().execute(q).fetchall()
+        # Fetch plain tuples from the driver's cursor: every column is a number (see above),
+        # so SQLAlchemy's Row objects would only add a Python object per row
+        result = session.connection().execute(q)
+        try:
+            rows = result.cursor.fetchall()
+        finally:
+            result.close()
         if not rows:
             return [BeliefsDataFrame(sensor=s) for s in sensors]
 
         # Read each column straight into a typed array, rather than transposing the
         # rows first, which would hold a second copy of the whole result in memory
         def column(i: int, dtype) -> np.ndarray:
-            return np.fromiter((row[i] for row in rows), dtype=dtype, count=len(rows))
+            return np.fromiter(
+                map(operator.itemgetter(i), rows), dtype=dtype, count=len(rows)
+            )
 
         df = pd.DataFrame(
             {
@@ -1159,9 +1167,12 @@ class TimedBeliefDBMixin(TimedBelief):
         # and BeliefsDataFrame only needs to handle the categories of a categorical column
         source_map = {source.id: source for source in sources}
         codes, unique_source_ids = pd.factorize(df.pop("source_id"))
+        categories = [source_map[source_id] for source_id in unique_source_ids]
+        # Put the categories in source order, so the source level of the index is sorted, too,
+        # and pandas can sort and check the index by its codes rather than comparing sources row by row
         df["source"] = pd.Categorical.from_codes(
-            codes, categories=[source_map[source_id] for source_id in unique_source_ids]
-        )
+            codes, categories=categories
+        ).reorder_categories(sorted(categories))
 
         def finish(sensor, df, belief_horizons) -> BeliefsDataFrame:
             """Turn the rows of one sensor into its BeliefsDataFrame."""

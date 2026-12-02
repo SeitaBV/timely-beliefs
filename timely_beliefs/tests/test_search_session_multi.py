@@ -9,7 +9,7 @@ import pytest
 from pytz import utc
 from sqlalchemy import event
 
-from timely_beliefs import DBSensor, DBTimedBelief
+from timely_beliefs import DBBeliefSource, DBSensor, DBTimedBelief
 from timely_beliefs.sensors.func_store.knowledge_horizons import ex_post
 from timely_beliefs.tests import session
 from timely_beliefs.tests.conftest import (
@@ -365,3 +365,40 @@ def test_one_query_per_group(
     )
     assert 1 < n < len(sensors)
     assert len(statements(sensors, most_recent_only=True, **base)) == len(sensors)
+
+
+def test_search_compares_sources_once_per_source(instantaneous_sensor, monkeypatch):
+    """Sources whose ids, names and order of appearance all differ are compared a few times, rather than once per row.
+
+    search_session gives the categorical source column its categories in source order,
+    so the source level of the index is sorted and pandas sorts the index by its codes.
+    """
+    sources = [DBBeliefSource(name) for name in ("zeta", "alpha", "Mike")]
+    session.add_all(sources)
+    session.flush()
+    start = datetime(2024, 1, 1, tzinfo=utc)
+    session.add_all(
+        DBTimedBelief(
+            sensor=instantaneous_sensor,
+            source=source,
+            event_start=start + timedelta(minutes=e),
+            belief_horizon=timedelta(hours=1),
+            event_value=float(e),
+        )
+        for e in range(200)
+        for source in sources
+    )
+    session.flush()
+    comparisons = [0]
+    lt = DBBeliefSource.__lt__
+
+    def counting_lt(self, other):
+        comparisons[0] += 1
+        return lt(self, other)
+
+    monkeypatch.setattr(DBBeliefSource, "__lt__", counting_lt)
+    df = DBTimedBelief.search_session(session, instantaneous_sensor)
+    assert comparisons[0] < 20
+    source_level = df.index.levels[df.index.names.index("source")]
+    assert list(source_level) == sorted(sources)
+    assert df.index.is_monotonic_increasing
