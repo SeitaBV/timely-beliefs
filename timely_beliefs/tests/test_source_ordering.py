@@ -254,3 +254,39 @@ def test_db_belief_source_mixed_with_in_memory_source(db):
     assert mem_s != db_s
     assert db_s < mem_s
     assert not (mem_s < db_s)
+
+
+def test_db_belief_source_order_reads_the_name_not_str(db, monkeypatch):
+    """Ordering database-backed sources follows their names, without building their string form.
+
+    A subclass may give __str__ a costly description, and pandas compares sources once per row when it checks whether an index is sorted.
+    """
+    sources = flushed_sources("charlie", "alpha", "bravo")
+    calls = []
+
+    def costly_str(source):
+        calls.append(source)
+        # A description that would order the sources differently from their names.
+        return {"alpha": "z", "bravo": "y", "charlie": "x"}[source.name]
+
+    monkeypatch.setattr(DBBeliefSource, "__str__", costly_str)
+    assert [s.name for s in sorted(sources)] == ["alpha", "bravo", "charlie"]
+    assert not calls
+
+
+def test_unflushed_sources_with_the_same_name_order_by_their_string_form(monkeypatch):
+    """Sources that were not flushed yet have no row to go by, so within a name they follow their string form,
+    which is the same in every process, rather than object identity (memory addresses), which is not.
+    """
+    import timely_beliefs.sources.classes as source_classes
+
+    monkeypatch.setattr(DBBeliefSource, "__str__", lambda source: source.label)
+    v1, v2 = DBBeliefSource(name="alpha"), DBBeliefSource(name="alpha")
+    v1.label, v2.label = "alpha's v1", "alpha's v2"
+    # Object identity that would put v2 first, as a memory address may
+    fake = {id(v1): 2, id(v2): 1}
+    monkeypatch.setattr(
+        source_classes, "id", lambda o: fake.get(id(o), id(o)), raising=False
+    )
+    assert [s.label for s in sorted([v2, v1])] == ["alpha's v1", "alpha's v2"]
+    assert [s.label for s in sorted([v1, v2])] == ["alpha's v1", "alpha's v2"]

@@ -90,16 +90,27 @@ class BeliefSourceDBMixin(BeliefSource):
 def _order_key(source: BeliefSource) -> tuple:
     """Key to order sources by, consistent with how `BeliefSourceDBMixin` and `BeliefSource` define equality.
 
-    A flushed database-backed source is ordered by its mapped class name and primary key, read from its identity key.
-    Any other source is ordered by object identity.
+    Sources are ordered by name first, as `__lt__` says.
+    Within a name, a flushed database-backed source is ordered by its mapped class name and primary key, read from its identity key,
+    and any other source by its string form, then by object identity.
+
+    The name is read from the `name` attribute rather than from `str(source)`.
+    The two are the same for this package's sources, but a subclass may give `__str__` a longer description,
+    and pandas compares sources once per row when checking whether an index is sorted,
+    so building that description on every comparison can dominate a search.
     """
+    name = getattr(source, "name", None)
+    if not isinstance(name, str):
+        name = str(source)
     identity_key = (
         inspect(source).key if isinstance(source, BeliefSourceDBMixin) else None
     )
     if identity_key is None:
-        return str(source), True, "", (), id(source)
+        # Not flushed yet, so no row to go by: its string form keeps the order the same in every process,
+        # and object identity only splits sources that read alike. Built only for such sources, which are rare in a search.
+        return name, True, str(source), (), id(source)
     mapped_class, primary_key, _ = identity_key
-    return str(source), False, mapped_class.__name__, primary_key, 0
+    return name, False, mapped_class.__name__, primary_key, 0
 
 
 class DBBeliefSource(Base, BeliefSourceDBMixin):
