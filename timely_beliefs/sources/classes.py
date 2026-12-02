@@ -92,7 +92,7 @@ def _order_key(source: BeliefSource) -> tuple:
 
     Sources are ordered by name first, as `__lt__` says.
     Within a name, a flushed database-backed source is ordered by its mapped class name and primary key, read from its identity key,
-    and any other source by object identity.
+    and any other source by its string form, then by object identity.
 
     The name is read from the `name` attribute rather than from `str(source)`.
     The two are the same for this package's sources, but a subclass may give `__str__` a longer description,
@@ -106,7 +106,9 @@ def _order_key(source: BeliefSource) -> tuple:
         inspect(source).key if isinstance(source, BeliefSourceDBMixin) else None
     )
     if identity_key is None:
-        return name, True, "", (), id(source)
+        # Not flushed yet, so no row to go by: its string form keeps the order the same in every process,
+        # and object identity only splits sources that read alike. Built only for such sources, which are rare in a search.
+        return name, True, str(source), (), id(source)
     mapped_class, primary_key, _ = identity_key
     return name, False, mapped_class.__name__, primary_key, 0
 
