@@ -1129,7 +1129,13 @@ class TimedBeliefDBMixin(TimedBelief):
         # the ORM's autoflush would otherwise have taken care of
         if session.autoflush:
             session.flush()
-        rows = session.connection().execute(q).fetchall()
+        # Fetch plain tuples from the driver's cursor: every column is a number (see above),
+        # so SQLAlchemy's Row objects would only add a Python object per row
+        result = session.connection().execute(q)
+        try:
+            rows = result.cursor.fetchall()
+        finally:
+            result.close()
         if not rows:
             return [BeliefsDataFrame(sensor=s) for s in sensors]
 
