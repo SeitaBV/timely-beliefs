@@ -2934,7 +2934,19 @@ class _CsvRows(io.TextIOBase):
     """
 
     def __init__(self, frame: pd.DataFrame, columns: list[str]):
-        self._rows = frame[columns].itertuples(index=False, name=None)
+        frame = frame[columns]
+        for column in columns:
+            if isinstance(frame[column].dtype, pd.StringDtype):
+                # A text column marks a missing value as NaN (pandas 3's default str dtype) or as pd.NA,
+                # so turn both into None: in a text column, they stand for NULL rather than for a NaN float.
+                frame = frame.assign(
+                    **{
+                        column: frame[column]
+                        .astype(object)
+                        .where(frame[column].notna(), None)
+                    }
+                )
+        self._rows = frame.itertuples(index=False, name=None)
         self._buffer = io.StringIO()
         self._writer = csv.writer(self._buffer, lineterminator="\n")
         self._pending = ""
