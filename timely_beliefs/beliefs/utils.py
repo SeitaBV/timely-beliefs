@@ -11,6 +11,7 @@ import pytz
 from packaging import version
 from pandas.core.groupby import DataFrameGroupBy
 from pandas.tseries.frequencies import to_offset
+from sqlalchemy.orm import Session
 
 from timely_beliefs import BeliefSource, Sensor
 from timely_beliefs import utils as tb_utils
@@ -1332,3 +1333,209 @@ def upsample_beliefs_data_frame(
         df = df.replace(unique_event_value_not_in_df, np.nan)
     df.event_resolution = event_resolution
     return df
+
+
+def drop_unchanged_beliefs(
+    bdf: classes.BeliefsDataFrame,
+    timed_belief_class: type[classes.TimedBeliefDBMixin] | None = None,
+    session: Session | None = None,
+) -> classes.BeliefsDataFrame:
+    """Drop beliefs that say the same as the belief right before them.
+
+    A belief is unchanged if the belief right before it, about the same event and from the same source,
+    gives the same value for each cumulative probability.
+    "Right before" is in belief-time order, among the beliefs in the frame and, if a session is given, the ones already stored,
+    so a value that changes and changes back is kept, also when the whole change is in one frame.
+    Of a run of equal beliefs, the earliest is kept, so a value is known from the moment it was first believed.
+    This is the rule of FlexMeasures' drop_unchanged_beliefs (FlexMeasures PR #2687).
+
+    Ex-ante and ex-post beliefs are compared separately, so that the oldest ex-post belief is kept,
+    even if it does not deviate from the most recent ex-ante belief.
+    A probabilistic belief is compared whole, and kept whole if any of its cumulative probabilities changed.
+
+    :param bdf:                 the beliefs to filter
+    :param timed_belief_class:  the database class of the beliefs (a TimedBeliefDBMixin subclass), to look up stored beliefs
+    :param session:             if given (together with timed_belief_class), also compare with the beliefs stored for the frame's sensor,
+                                which is useful to prevent cluttering up a database with unchanged beliefs,
+                                and to prevent duplicate key violations when the same beliefs are saved again
+    :returns:                   the beliefs that are not unchanged, as rows of the given frame,
+                                with its index (index type and level order) and in its row order, also when the frame is empty
+    :raises ValueError:         if only one of timed_belief_class and session is given
+    """
+    if (session is None) != (timed_belief_class is None):
+        raise ValueError(
+            "To compare with stored beliefs, pass both session and timed_belief_class; to compare within the frame only, pass neither."
+        )
+    if bdf.empty:
+        return bdf
+    is_ex_ante = np.asarray(bdf.belief_horizons > timedelta(0))
+    if is_ex_ante.all() or not is_ex_ante.any():
+        return bdf[_kept_rows(bdf, timed_belief_class, session)]
+    # Ex-ante and ex-post beliefs are compared separately; the kept rows of both stay in the frame's row order.
+    is_kept = np.zeros(len(bdf), dtype=bool)
+    for is_kind in (is_ex_ante, ~is_ex_ante):
+        is_kept[is_kind] = _kept_rows(bdf[is_kind], timed_belief_class, session)
+    return bdf[is_kept]
+
+
+def _kept_rows(
+    bdf: classes.BeliefsDataFrame,
+    timed_belief_class: type[classes.TimedBeliefDBMixin] | None,
+    session: Session | None,
+) -> np.ndarray:
+    """Which rows of bdf (all ex-ante or all ex-post beliefs) to keep, compared with the stored beliefs of the same kind, if a session is given."""
+    bdf_db = None
+    stored_sources = [
+        source
+        for source in bdf.lineage.sources
+        if getattr(source, "id", None) is not None
+    ]
+    if session is not None and stored_sources:
+        # Look up the stored beliefs of the same kind (ex-ante or ex-post) and from the same sources,
+        # so that each new belief can be compared with the one right before it.
+        lookup = (
+            dict(horizons_at_least=timedelta(0))
+            if bdf.belief_horizons[0] > timedelta(0)
+            else dict(horizons_at_most=timedelta(0))
+        )
+        bdf_db = timed_belief_class.search_session(
+            session=session,
+            sensor=bdf.sensor,
+            event_ends_after=bdf.event_starts.min(),
+            event_starts_before=bdf.event_ends.max(),
+            source=stored_sources,
+            most_recent_beliefs_only=False,
+            **lookup,
+        )
+    return _is_kept(bdf, bdf_db)
+
+
+def _drop_unchanged_beliefs_compared_to(
+    bdf: classes.BeliefsDataFrame,
+    bdf_db: classes.BeliefsDataFrame | None,
+) -> classes.BeliefsDataFrame:
+    """Drop the beliefs in bdf that say the same as the belief right before them, among the beliefs in bdf and bdf_db together.
+
+    Returns rows of bdf, as given (see _is_kept).
+    """
+    if bdf.empty:
+        return bdf
+    return bdf[_is_kept(bdf, bdf_db)]
+
+
+def _is_kept(
+    bdf: classes.BeliefsDataFrame,
+    bdf_db: classes.BeliefsDataFrame | None,
+) -> np.ndarray:
+    """Which rows of bdf say something else than the belief right before them, among the beliefs in bdf and bdf_db together.
+
+    Assumes either all ex-ante beliefs or all ex-post beliefs. Three cases are handled:
+
+    1. An unchanged belief: the belief right before it says the same, whether that belief is stored or in bdf; it is dropped.
+    2. An exact duplicate: a belief with the same belief time is stored with the same value.
+       A stored belief counts as coming right before a new one at the same belief time, so it is dropped.
+       A different value at the same belief time is kept, leaving it to the caller to replace or refuse the stored one.
+    3. A repeated row: the same row occurs more than once in bdf, as when overlapping chunks are concatenated; it is kept once.
+
+    Sources are compared by ID where they have one, because the frame's sources may be detached copies of the stored ones.
+    Either frame may be indexed by belief time or by belief horizon, with its levels in any order;
+    the result is a boolean mask over the rows of bdf, in its row order, so the frame's index needs no conversion.
+    """
+    rows = _belief_keys_per_row(bdf)
+    repeated = rows.duplicated().to_numpy()
+    new = _beliefs_as_distributions(rows[~repeated])
+    if bdf_db is not None and not bdf_db.empty:
+        stored = _beliefs_as_distributions(_belief_keys_per_row(bdf_db))
+        # Only the events and sources in bdf matter.
+        stored = stored[
+            stored["event_start"].isin(new["event_start"])
+            & stored["source_id"].isin(new["source_id"])
+        ]
+    else:
+        stored = new.iloc[0:0]
+
+    # Line up all beliefs about each event from each source in belief-time order,
+    # with a stored belief coming right before a new one at the same belief time.
+    sequence = pd.concat(
+        [stored.assign(is_new=False), new.assign(is_new=True)], ignore_index=True
+    ).sort_values(["event_start", "source_id", "belief_time", "is_new"])
+    previous = sequence.groupby(["event_start", "source_id"], sort=False)[
+        "distribution"
+    ].shift()
+    unchanged = sequence["distribution"] == previous
+    kept = sequence[sequence["is_new"] & ~unchanged]
+
+    # Keep every row of each kept belief, once.
+    belief_keys = ["event_start", "source_id", "belief_time"]
+    is_kept = pd.MultiIndex.from_frame(rows[belief_keys]).isin(
+        pd.MultiIndex.from_frame(kept[belief_keys])
+    )
+    return is_kept & ~repeated
+
+
+def _source_keys(index: pd.MultiIndex) -> np.ndarray:
+    """The ID of each row's source, or a negative number unique to each source that has no ID.
+
+    Each distinct source is looked up once, and its key is spread over its rows through the index's codes.
+    A source without an ID (not stored, or not flushed yet) matches no stored belief,
+    and two such sources must not be taken for one and the same source.
+    """
+    level = index.names.index("source")
+    keys = []
+    without_id = 0
+    for source in index.levels[level]:
+        source_id = getattr(source, "id", None)
+        if source_id is None:
+            without_id += 1
+            keys.append(-without_id)
+        else:
+            keys.append(source_id)
+    return np.asarray(keys, dtype="int64")[index.codes[level]]
+
+
+def _belief_keys_per_row(bdf: classes.BeliefsDataFrame) -> pd.DataFrame:
+    """The event start, source key, belief time, cumulative probability and value of each row, in the frame's row order.
+
+    Works for a frame indexed by belief time or by belief horizon, with its levels in any order.
+    Times are given in UTC, so that keys from frames in different time zones line up:
+    a time in the hour that a clock change repeats equals its UTC instant, but hashes differently (PEP 495 leaves fold out of the hash).
+    """
+    return pd.DataFrame(
+        {
+            "event_start": pd.DatetimeIndex(bdf.event_starts).tz_convert("UTC"),
+            "source_id": _source_keys(bdf.index),
+            "belief_time": pd.DatetimeIndex(bdf.belief_times).tz_convert("UTC"),
+            "cumulative_probability": bdf.index.get_level_values(
+                "cumulative_probability"
+            ),
+            "event_value": bdf["event_value"].to_numpy(),
+        }
+    )
+
+
+def _beliefs_as_distributions(rows: pd.DataFrame) -> pd.DataFrame:
+    """One row per belief, holding its whole distribution as a tuple of (cumulative probability, value) pairs.
+
+    Takes the rows of a frame as _belief_keys_per_row describes them.
+    """
+    rows = rows.sort_values(
+        ["event_start", "source_id", "belief_time", "cumulative_probability"]
+    )
+    belief_keys = ["event_start", "source_id", "belief_time"]
+    # A missing value repeats a missing value, so NaN is replaced by None, which equals itself.
+    values = rows["event_value"].astype(object).where(rows["event_value"].notna(), None)
+    if not rows.duplicated(belief_keys).any():
+        # Deterministic beliefs (one row each) need no grouping.
+        # Each is still wrapped as a tuple of pairs, so that it compares equal to the same belief from the grouped path below.
+        rows["distribution"] = [
+            ((probability, value),)
+            for probability, value in zip(rows["cumulative_probability"], values)
+        ]
+        return rows[belief_keys + ["distribution"]].reset_index(drop=True)
+    rows["pair"] = list(zip(rows["cumulative_probability"], values))
+    return (
+        rows.groupby(belief_keys, sort=False)["pair"]
+        .agg(tuple)
+        .rename("distribution")
+        .reset_index()
+    )
