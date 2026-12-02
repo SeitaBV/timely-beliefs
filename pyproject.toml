@@ -47,13 +47,15 @@ dependencies = [
 
     "numpy",
     # https://github.com/SeitaBV/timely-beliefs/issues/148
-    "pandas >= 1.4.0, != 2.1.0, !=2.1.1, < 3",
+    "pandas >= 1.4.0, != 2.1.0, !=2.1.1",
 ]
 dynamic = ["version"]
 
 [project.optional-dependencies]
 viz = [
     "altair>=4.0.0, <5",
+    # Altair 4 does not work with pandas 3, and our charts do not work with Altair 5 yet
+    "pandas < 3",
 ]
 forecast = [
     "sktime",

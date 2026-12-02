@@ -177,7 +177,8 @@ This will create an interactive Vega-Lite chart like the one in the screenshot a
 
 ## Development
 
-The `timely_beliefs` package runs on `pandas>=1.1.5`.
+The `timely_beliefs` package runs on `pandas>=1.4.0`, including pandas 3.
+The visualisation extra (`timely-beliefs[viz]`) still requires `pandas<3`, because it relies on Altair 4.
 Contact us if you need support for older versions.
 We welcome other contributions to `timely_beliefs`.
 
