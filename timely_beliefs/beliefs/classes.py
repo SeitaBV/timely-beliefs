@@ -1136,7 +1136,9 @@ class TimedBeliefDBMixin(TimedBelief):
         # Read each column straight into a typed array, rather than transposing the
         # rows first, which would hold a second copy of the whole result in memory
         def column(i: int, dtype) -> np.ndarray:
-            return np.fromiter((row[i] for row in rows), dtype=dtype, count=len(rows))
+            return np.fromiter(
+                map(operator.itemgetter(i), rows), dtype=dtype, count=len(rows)
+            )
 
         df = pd.DataFrame(
             {
