@@ -863,9 +863,11 @@ def fill_in_sources(
         if look_up_sources is not None:
             source_names = df["source"].unique()
             look_up_source_names = [source.name for source in look_up_sources]
-            for source_name in source_names:
-                source = look_up_sources[look_up_source_names.index(source_name)]
-                df["source"].replace(source_name, source, inplace=True)
+            sources_by_name = {
+                source_name: look_up_sources[look_up_source_names.index(source_name)]
+                for source_name in source_names
+            }
+            df["source"] = df["source"].map(sources_by_name)
         else:
             warnings.warn(
                 f"Sources are stored in {ext} file by their name or id. Please specify a list of BeliefSources for looking them up."
