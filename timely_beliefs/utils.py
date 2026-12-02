@@ -103,6 +103,21 @@ def enforce_tz(
     return dt
 
 
+def resolution_to_frequency(
+    resolution: timedelta | pd.Timedelta,
+) -> timedelta | pd.Timedelta | pd.offsets.Day:
+    """Turn a resolution into a frequency for resampling, grouping and date ranges, which counts whole days as calendar days.
+
+    Pandas 3 reads a timedelta of a whole number of days as a fixed number of 24 hours,
+    so days would no longer start at midnight after a DST transition.
+    Pandas 2 read such a timedelta as calendar days, and so does a Day offset in either version.
+    """
+    td = pd.Timedelta(resolution)
+    if td.days > 0 and td == pd.Timedelta(days=td.days):
+        return pd.offsets.Day(td.days)
+    return resolution
+
+
 def all_of_type(seq: Sequence, element_type) -> bool:
     """Return true if all elements in sequence are of the same type."""
     for item in seq:
