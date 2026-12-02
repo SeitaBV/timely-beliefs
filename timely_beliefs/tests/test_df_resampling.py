@@ -236,6 +236,43 @@ def test_upsample_probabilistic(df_4323, test_source_a: BeliefSource):
     )["event_value"].values.tolist()[0:9] == [0, 1, 2, 0, 1, 2, 0, 1, 2]
 
 
+def test_upsample_beliefs_of_different_probabilistic_depth():
+    """Upsampling adds no cumulative probabilities to a belief that did not have them.
+
+    Here, a probabilistic and a deterministic belief are held about the same event.
+    """
+    sensor = Sensor("price", event_resolution=timedelta(hours=1))
+    source = BeliefSource("ENTSO-E")
+    event_start = datetime(2021, 3, 28, 16, tzinfo=pytz.utc)
+    beliefs = [
+        TimedBelief(
+            sensor=sensor,
+            source=source,
+            event_start=event_start,
+            belief_time=datetime(2021, 3, 27, 9, tzinfo=pytz.utc),
+            cumulative_probability=cp,
+            event_value=value,
+        )
+        for cp, value in ((0.2, 20.0), (0.5, 21.0))
+    ] + [
+        TimedBelief(
+            sensor=sensor,
+            source=source,
+            event_start=event_start,
+            belief_time=datetime(2021, 3, 27, 11, tzinfo=pytz.utc),
+            cumulative_probability=0.5,
+            event_value=21.0,
+        )
+    ]
+    df = BeliefsDataFrame(beliefs).resample_events(timedelta(minutes=30))
+    assert len(df) == 2 * 3  # 2 half-hours, each with the 3 original rows
+    later_belief = df.xs(
+        datetime(2021, 3, 27, 11, tzinfo=pytz.utc), level="belief_time"
+    )
+    assert set(later_belief.index.get_level_values("cumulative_probability")) == {0.5}
+    assert not df["event_value"].isna().any()
+
+
 def test_downsample_probabilistic(df_4323, test_source_a: BeliefSource):
     """Test downsampling probabilistic beliefs."""
     df = df_4323

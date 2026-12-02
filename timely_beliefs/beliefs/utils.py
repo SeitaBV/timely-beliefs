@@ -329,6 +329,8 @@ def beliefs_wide_to_long(
         df_wide[value_cols]
         .rename(columns=dict(zip(value_cols, cps)))
         .stack()  # stack cps into a new level
+        # Drop the cps a belief does not have, which pandas 3's stack no longer drops by itself
+        .dropna()
         .rename("event_value")
         .to_frame()
     )
