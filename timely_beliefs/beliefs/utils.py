@@ -489,8 +489,14 @@ def compute_accuracy_scores(
     respectively.
     The returned reference_value column stays signed (the mean of all events) and is not the WAPE denominator.
     For your convenience, hopefully, we left the column names unchanged.
-    For probabilistic reference observations, the CRPS takes into account all possible outcomes.
-    However, the MAPE and WAPE use the middle observation (cp=0.5) as their denominator.
+    For probabilistic reference observations, the CRPS takes into account all possible outcomes,
+    and the MAPE and WAPE divide by the expected absolute reference observation E|Y| (rather than by the absolute value
+    of the middle observation), which equals |y| for a deterministic reference observation.
+    The returned reference_value column is still the middle observation (cp=0.5) for probabilistic reference observations.
+
+    With lite_metrics, the MAPE and WAPE are skipped, but their denominator is returned
+    (abs_reference_value column: the mean expected absolute reference observation of the events that were scored),
+    so callers can still compute the WAPE over several calls (as the accuracy chart does).
 
     If a baseline source is given, also compute the CRPS skill score (crpss) of each source with respect to it:
     crpss = 1 - CRPS / CRPS_baseline, see compute_skill_scores.
@@ -517,19 +523,19 @@ def compute_accuracy_scores(
     df_scores = df_scores.rename(
         columns={"crps": "mae"}
     )  # Technically, we have yet to take the mean
+    abs_reference_value = df_scores.pop("abs_reference_value")
     if baseline_source is not None:
         event_scores = df_scores["mae"].copy()
     if lite_metrics is False:
-        abs_reference_value = df_scores["reference_value"].abs()
         df_scores["mape"] = (df_scores["mae"] / abs_reference_value).replace(
             [np.inf, -np.inf], np.nan
         )
-        df_scores["_abs_reference_value"] = abs_reference_value.where(
-            df_scores["mae"].notna()
-        )
+    df_scores["abs_reference_value"] = abs_reference_value.where(
+        df_scores["mae"].notna()
+    )
     df_scores = df_scores.groupby(level=["source"], group_keys=False).mean()
     if lite_metrics is False:
-        abs_reference_mean = df_scores.pop("_abs_reference_value")
+        abs_reference_mean = df_scores.pop("abs_reference_value")
         df_scores["wape"] = (df_scores["mae"] / abs_reference_mean).replace(
             [np.inf, -np.inf], np.nan
         )
