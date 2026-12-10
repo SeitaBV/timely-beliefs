@@ -21,7 +21,7 @@ from timely_beliefs import (
     TimedBelief,
 )
 from timely_beliefs.beliefs.classes import _custom_criteria_are_group_constant
-from timely_beliefs.sensors.func_store.knowledge_horizons import ex_post
+from timely_beliefs.sensors.func_store.knowledge_horizons import ex_ante, ex_post
 from timely_beliefs.tests import engine, session
 
 
@@ -1097,3 +1097,41 @@ def test_query_event_window_ending_around_dst_transition(
     assert list(bdf.index.get_level_values("event_start")) == list(
         expected_event_starts
     )
+
+
+@pytest.mark.parametrize("representation", BOUND_REPRESENTATIONS)
+def test_query_beliefs_before_shifted_across_dst_transition(
+    test_source_a: DBBeliefSource,
+    representation: str,
+):
+    """Beliefs formed before the belief time bound are found when its knowledge horizon shifts it across a DST transition.
+
+    For a day-ahead sensor, the rough belief time filter adds the 1-day knowledge horizon to the bound.
+    The day before the clocks go forward (Europe/Amsterdam, 2026-03-29), a day of wall-clock time is only 23 hours.
+    """
+    sensor = DBSensor(
+        name="day-ahead sensor",
+        event_resolution=timedelta(hours=1),
+        knowledge_horizon=(ex_ante, dict(ex_ante_horizon=timedelta(days=1))),
+    )
+    session.add(sensor)
+    session.flush()
+    beliefs_before = datetime(2026, 3, 28, 11, tzinfo=utc)  # 12:00+01:00
+    event_starts = pd.date_range("2026-03-29 10:00Z", periods=6, freq="1h")
+    for event_start in event_starts:
+        session.add(
+            DBTimedBelief(
+                source=test_source_a,
+                sensor=sensor,
+                event_value=1.0,
+                belief_time=beliefs_before - timedelta(minutes=30),
+                event_start=event_start.to_pydatetime(),
+            )
+        )
+    session.flush()
+    bdf = DBTimedBelief.search_session(
+        session=session,
+        sensor=sensor,
+        beliefs_before=as_bound(beliefs_before, representation),
+    )
+    assert len(bdf) == len(event_starts)
