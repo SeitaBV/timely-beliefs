@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import warnings
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
 import pandas as pd
@@ -70,6 +70,25 @@ def parse_datetime_like(
             f"Could not parse {variable_name if variable_name else 'datetime'} {dt}, because {e}"
         )
     return enforce_tz(dt, variable_name)
+
+
+def parse_datetime_bound(
+    dt: datetime | str | pd.Timestamp, variable_name: str | None = None
+) -> datetime:
+    """Parse a datetime-like search bound as a timezone-aware datetime.datetime object in UTC.
+
+    Search bounds are shifted by timedeltas (such as an event resolution or a knowledge horizon).
+    Adding a timedelta to a datetime.datetime is wall-clock arithmetic within its tzinfo,
+    which for a zoneinfo.ZoneInfo (the default tzinfo of pandas 3) is off by an hour
+    whenever the result crosses a DST transition, and also resets the fold attribute,
+    so that a datetime within the repeated hour of a backward DST transition moves to its first occurrence.
+    In UTC, adding a timedelta is absolute arithmetic, which is what the search filters need.
+
+    :param dt: datetime-like object
+    :param variable_name: used to give a better error message in case the variable failed to parse
+    :return: timezone-aware datetime in UTC
+    """
+    return parse_datetime_like(dt, variable_name).astimezone(timezone.utc)
 
 
 def enforce_tz(

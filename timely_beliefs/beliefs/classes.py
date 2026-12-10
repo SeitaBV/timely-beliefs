@@ -750,29 +750,30 @@ class TimedBeliefDBMixin(TimedBelief):
         """
         source_class = cls.source.property.mapper.class_
 
-        # Check for timezone-aware datetime input
+        # Check for timezone-aware datetime input, and convert it to UTC,
+        # so that shifting a bound by a timedelta below is absolute arithmetic
         if not pd.isnull(event_starts_after):
-            event_starts_after = tb_utils.parse_datetime_like(
+            event_starts_after = tb_utils.parse_datetime_bound(
                 event_starts_after, "event_starts_after"
             )
         if not pd.isnull(event_ends_after):
-            event_ends_after = tb_utils.parse_datetime_like(
+            event_ends_after = tb_utils.parse_datetime_bound(
                 event_ends_after, "event_ends_after"
             )
         if not pd.isnull(event_starts_before):
-            event_starts_before = tb_utils.parse_datetime_like(
+            event_starts_before = tb_utils.parse_datetime_bound(
                 event_starts_before, "event_starts_before"
             )
         if not pd.isnull(event_ends_before):
-            event_ends_before = tb_utils.parse_datetime_like(
+            event_ends_before = tb_utils.parse_datetime_bound(
                 event_ends_before, "event_ends_before"
             )
         if not pd.isnull(beliefs_after):
-            beliefs_after = tb_utils.parse_datetime_like(
+            beliefs_after = tb_utils.parse_datetime_bound(
                 beliefs_after, "belief_not_before"
             )
         if not pd.isnull(beliefs_before):
-            beliefs_before = tb_utils.parse_datetime_like(
+            beliefs_before = tb_utils.parse_datetime_bound(
                 beliefs_before, "belief_before"
             )
 
