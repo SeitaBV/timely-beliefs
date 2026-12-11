@@ -7,6 +7,12 @@ from pytz import utc
 
 import timely_beliefs as tb
 from timely_beliefs import BeliefSource, Sensor, TimedBelief, utils
+from timely_beliefs.sensors.func_store.knowledge_horizons import (
+    at_date,
+    ex_ante,
+    x_days_ago_at_y_oclock,
+)
+from timely_beliefs.tests.utils import AMS, BOUND_REPRESENTATIONS, as_bound
 
 
 @pytest.fixture(scope="function")
@@ -90,6 +96,144 @@ def test_day_ahead_belief_about_ex_ante_economical_event(
     ) - day_ahead_belief_about_ex_ante_economical_event.sensor.knowledge_horizon(
         day_ahead_belief_about_ex_ante_economical_event.event_start
     )
+
+
+def create_sensor(kind: str) -> Sensor:
+    """Sensors that differ in when their events can be known."""
+    if kind == "instantaneous":
+        # Known at the time of the event
+        return Sensor(name=kind, event_resolution=timedelta(0))
+    if kind == "ex-post":
+        # Known once the hour ends
+        return Sensor(name=kind, event_resolution=timedelta(hours=1))
+    if kind == "day-ahead":
+        # Known 24 hours before the hour starts
+        return Sensor(
+            name=kind,
+            event_resolution=timedelta(hours=1),
+            knowledge_horizon=(ex_ante, dict(ex_ante_horizon=timedelta(days=1))),
+        )
+    if kind == "at date":
+        # Known since a fixed time: 2026-10-24 12:00+02:00
+        return Sensor(
+            name=kind,
+            event_resolution=timedelta(hours=1),
+            knowledge_horizon=(
+                at_date,
+                dict(knowledge_time=datetime(2026, 10, 24, 10, tzinfo=utc)),
+            ),
+        )
+    if kind == "previous day at noon":
+        # Known since noon (local time) on the previous day
+        return Sensor(
+            name=kind,
+            event_resolution=timedelta(hours=1),
+            knowledge_horizon=(x_days_ago_at_y_oclock, dict(x=1, y=12, z=AMS)),
+        )
+    raise NotImplementedError(kind)
+
+
+@pytest.mark.parametrize("belief_time_in_utc", [False, True])
+@pytest.mark.parametrize("representation", BOUND_REPRESENTATIONS)
+@pytest.mark.parametrize(
+    "sensor_kind, event_start, belief_time, knowledge_time",
+    [
+        # The clocks go back (Europe/Amsterdam, 2026-10-25 01:00Z): event at 12:00+01:00, belief the day before at 12:00+02:00
+        pytest.param(
+            "instantaneous",
+            datetime(2026, 10, 25, 11, tzinfo=utc),
+            datetime(2026, 10, 24, 10, tzinfo=utc),
+            datetime(2026, 10, 25, 11, tzinfo=utc),
+            id="autumn, instantaneous",
+        ),
+        pytest.param(
+            "day-ahead",
+            datetime(2026, 10, 25, 11, tzinfo=utc),
+            datetime(2026, 10, 24, 10, tzinfo=utc),
+            datetime(2026, 10, 24, 11, tzinfo=utc),
+            id="autumn, day-ahead",
+        ),
+        pytest.param(
+            "at date",
+            datetime(2026, 10, 25, 11, tzinfo=utc),
+            datetime(2026, 10, 24, 9, tzinfo=utc),
+            datetime(2026, 10, 24, 10, tzinfo=utc),
+            id="autumn, at date",
+        ),
+        pytest.param(
+            "previous day at noon",
+            datetime(2026, 10, 25, 11, tzinfo=utc),
+            datetime(2026, 10, 24, 9, tzinfo=utc),
+            datetime(2026, 10, 24, 10, tzinfo=utc),
+            id="autumn, previous day at noon",
+        ),
+        # The event starts at 02:00+02:00 and ends an hour later, at 02:00+01:00 (the repeated hour)
+        pytest.param(
+            "ex-post",
+            datetime(2026, 10, 25, 0, tzinfo=utc),
+            datetime(2026, 10, 24, 22, tzinfo=utc),
+            datetime(2026, 10, 25, 1, tzinfo=utc),
+            id="autumn, ex-post",
+        ),
+        # The clocks go forward (2026-03-29 01:00Z): event at 12:00+02:00, belief the day before at 12:00+01:00
+        pytest.param(
+            "instantaneous",
+            datetime(2026, 3, 29, 10, tzinfo=utc),
+            datetime(2026, 3, 28, 11, tzinfo=utc),
+            datetime(2026, 3, 29, 10, tzinfo=utc),
+            id="spring, instantaneous",
+        ),
+        pytest.param(
+            "day-ahead",
+            datetime(2026, 3, 29, 10, tzinfo=utc),
+            datetime(2026, 3, 28, 11, tzinfo=utc),
+            datetime(2026, 3, 28, 10, tzinfo=utc),
+            id="spring, day-ahead",
+        ),
+        # The event starts at 01:00+01:00 and ends an hour later, at 03:00+02:00 (the skipped hour)
+        pytest.param(
+            "ex-post",
+            datetime(2026, 3, 29, 0, tzinfo=utc),
+            datetime(2026, 3, 28, 22, tzinfo=utc),
+            datetime(2026, 3, 29, 1, tzinfo=utc),
+            id="spring, ex-post",
+        ),
+    ],
+)
+def test_belief_timing_across_dst_transition(
+    sensor_kind: str,
+    event_start: datetime,
+    belief_time: datetime,
+    knowledge_time: datetime,
+    representation: str,
+    belief_time_in_utc: bool,
+):
+    """A belief's timing is absolute, however the timezone of its event start and belief time is expressed.
+
+    The times are given in UTC here, and passed to the belief in each of the representations.
+    For a zoneinfo timezone (the default of a pd.Timestamp in a region since pandas 3),
+    plain datetime arithmetic is wall-clock arithmetic, which is off by an hour across a DST transition.
+    """
+    sensor = create_sensor(sensor_kind)
+    belief = TimedBelief(
+        sensor=sensor,
+        source="test source",
+        event_value=1.0,
+        event_start=as_bound(event_start, representation),
+        belief_time=(
+            belief_time if belief_time_in_utc else as_bound(belief_time, representation)
+        ),
+    )
+    # Compare in UTC: within the repeated hour, a datetime never equals a datetime in another timezone
+    assert belief.belief_horizon == knowledge_time - belief_time
+    assert belief.knowledge_horizon == event_start - knowledge_time
+    assert belief.knowledge_time.astimezone(utc) == knowledge_time
+    assert belief.belief_time.astimezone(utc) == belief_time
+    assert belief.event_end.astimezone(utc) == event_start + sensor.event_resolution
+    # The derived times stay in the timezone of the event start
+    tz = belief.event_start.tzinfo
+    for derived_time in (belief.knowledge_time, belief.belief_time, belief.event_end):
+        assert derived_time.utcoffset() == derived_time.astimezone(tz).utcoffset()
 
 
 @pytest.mark.parametrize(

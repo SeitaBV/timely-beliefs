@@ -195,10 +195,11 @@ class TimedBelief(object):
             self.belief_horizon = tb_utils.parse_timedelta_like(belief_horizon)
         elif belief_time is not None:
             belief_time = tb_utils.parse_datetime_like(belief_time, "belief_time")
-            self.belief_horizon = (
+            # Subtract in UTC: subtracting two datetimes that share a tzinfo is wall-clock arithmetic,
+            # which is off by an hour if there is a DST transition between them
+            self.belief_horizon = tb_utils.to_utc(
                 self.sensor.knowledge_time(self.event_start, self.event_resolution)
-                - belief_time
-            )
+            ) - tb_utils.to_utc(belief_time)
 
     def __repr__(self):
         return (
@@ -214,7 +215,7 @@ class TimedBelief(object):
 
     @hybrid_property
     def event_end(self) -> datetime:
-        return self.event_start + self.sensor.event_resolution
+        return tb_utils.shift_datetime(self.event_start, self.sensor.event_resolution)
 
     @hybrid_property
     def knowledge_time(self) -> datetime:
@@ -230,7 +231,7 @@ class TimedBelief(object):
 
     @hybrid_property
     def belief_time(self) -> datetime:
-        return self.knowledge_time - self.belief_horizon
+        return tb_utils.shift_datetime(self.knowledge_time, -self.belief_horizon)
 
     @property
     def source_id(self):
