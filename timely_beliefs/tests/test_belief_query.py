@@ -1135,3 +1135,41 @@ def test_query_beliefs_before_shifted_across_dst_transition(
         beliefs_before=as_bound(beliefs_before, representation),
     )
     assert len(bdf) == len(event_starts)
+
+
+@pytest.mark.parametrize("representation", BOUND_REPRESENTATIONS)
+def test_query_beliefs_after_shifted_across_dst_transition(
+    test_source_a: DBBeliefSource,
+    representation: str,
+):
+    """Beliefs formed after the belief time bound are found when its knowledge horizon shifts it across a DST transition.
+
+    For a day-ahead sensor, the rough belief time filter adds the 1-day knowledge horizon to the bound.
+    The day before the clocks go back (Europe/Amsterdam, 2026-10-25), a day of wall-clock time is 25 hours.
+    """
+    sensor = DBSensor(
+        name="day-ahead sensor",
+        event_resolution=timedelta(hours=1),
+        knowledge_horizon=(ex_ante, dict(ex_ante_horizon=timedelta(days=1))),
+    )
+    session.add(sensor)
+    session.flush()
+    beliefs_after = datetime(2026, 10, 24, 10, tzinfo=utc)  # 12:00+02:00
+    event_starts = pd.date_range("2026-10-25 11:00Z", periods=6, freq="1h")
+    for event_start in event_starts:
+        session.add(
+            DBTimedBelief(
+                source=test_source_a,
+                sensor=sensor,
+                event_value=1.0,
+                belief_time=beliefs_after + timedelta(minutes=30),
+                event_start=event_start.to_pydatetime(),
+            )
+        )
+    session.flush()
+    bdf = DBTimedBelief.search_session(
+        session=session,
+        sensor=sensor,
+        beliefs_after=as_bound(beliefs_after, representation),
+    )
+    assert len(bdf) == len(event_starts)
