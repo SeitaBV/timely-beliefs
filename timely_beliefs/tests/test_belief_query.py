@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import pytest
+import pytz
 from pytz import utc
 from sqlalchemy import and_, event, select, text
 
@@ -19,6 +21,7 @@ from timely_beliefs import (
     TimedBelief,
 )
 from timely_beliefs.beliefs.classes import _custom_criteria_are_group_constant
+from timely_beliefs.sensors.func_store.knowledge_horizons import ex_ante, ex_post
 from timely_beliefs.tests import engine, session
 
 
@@ -960,3 +963,213 @@ def test_search_session_multi_equals_one_search_per_sensor(
     assert len(found) == len(sensors)
     for sensor, bdf, expected_bdf in zip(sensors, found, expected):
         pd.testing.assert_frame_equal(bdf, expected_bdf)
+
+
+# The night of a backward DST transition in Europe/Amsterdam: 02:00-03:00 local time occurs twice.
+# 2026-10-25 00:00Z is 02:00+02:00 (the first occurrence), and 01:00Z is 02:00+01:00 (the second).
+AMS = "Europe/Amsterdam"
+BOUND_REPRESENTATIONS = [
+    "utc",
+    "fixed offset",
+    "pd.Timestamp in region",
+    "zoneinfo datetime",
+    "pytz datetime",
+]
+
+
+def as_bound(utc_dt: datetime, representation: str) -> datetime | pd.Timestamp:
+    """Express the same instant in the various timezone-aware ways a caller might use."""
+    if representation == "utc":
+        return utc_dt
+    if representation == "fixed offset":
+        offset = pd.Timestamp(utc_dt).tz_convert(AMS).utcoffset()
+        return utc_dt.astimezone(timezone(offset))
+    if representation == "pd.Timestamp in region":
+        return pd.Timestamp(utc_dt).tz_convert(AMS)
+    if representation == "zoneinfo datetime":
+        return utc_dt.astimezone(ZoneInfo(AMS))
+    if representation == "pytz datetime":
+        return utc_dt.astimezone(pytz.timezone(AMS))
+    raise NotImplementedError(representation)
+
+
+def create_ex_post_sensor() -> DBSensor:
+    """A 15-minute sensor whose events are known once they end (its knowledge horizon is minus 15 minutes)."""
+    sensor = DBSensor(
+        name="ex-post sensor",
+        event_resolution=timedelta(minutes=15),
+        knowledge_horizon=(ex_post, dict(ex_post_horizon=timedelta(0))),
+    )
+    session.add(sensor)
+    session.flush()
+    return sensor
+
+
+def add_forecasts(
+    sensor: DBSensor,
+    source: DBBeliefSource,
+    revision_time: datetime,
+    event_starts: pd.DatetimeIndex,
+) -> None:
+    """Record a forecast an hour before the revision time (value 1), and a revised forecast at the revision time (value 2)."""
+    for event_start in event_starts:
+        for belief_time, value in (
+            (revision_time - timedelta(hours=1), 1.0),
+            (revision_time, 2.0),
+        ):
+            session.add(
+                DBTimedBelief(
+                    source=source,
+                    sensor=sensor,
+                    event_value=value,
+                    belief_time=belief_time,
+                    event_start=event_start.to_pydatetime(),
+                )
+            )
+    session.flush()
+
+
+@pytest.mark.parametrize("representation", BOUND_REPRESENTATIONS)
+@pytest.mark.parametrize(
+    "revision_time",
+    [
+        datetime(2026, 10, 25, 0, tzinfo=utc),  # 02:00+02:00
+        datetime(2026, 10, 25, 1, tzinfo=utc),  # 02:00+01:00, in the repeated hour
+        datetime(2026, 10, 25, 1, 30, tzinfo=utc),  # 02:30+01:00
+        # 03:00+01:00, which the ex-post knowledge horizon (minus 15 minutes) shifts into the repeated hour
+        datetime(2026, 10, 25, 2, tzinfo=utc),
+    ],
+)
+def test_query_beliefs_before_around_dst_transition(
+    test_source_a: DBBeliefSource,
+    revision_time: datetime,
+    representation: str,
+):
+    """Beliefs formed at the belief time bound are found, however the timezone of the bound is expressed."""
+    sensor = create_ex_post_sensor()
+    event_starts = pd.date_range(
+        "2026-10-25 06:00Z", "2026-10-25 08:00Z", freq="15min", inclusive="left"
+    )
+    add_forecasts(sensor, test_source_a, revision_time, event_starts)
+    bdf = DBTimedBelief.search_session(
+        session=session,
+        sensor=sensor,
+        beliefs_before=as_bound(revision_time, representation),
+    )
+    # Both the first and the revised forecast about each event
+    assert len(bdf) == 2 * len(event_starts)
+    assert sorted(set(bdf["event_value"])) == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("representation", BOUND_REPRESENTATIONS)
+@pytest.mark.parametrize(
+    "event_ends_before",
+    [
+        datetime(2026, 10, 25, 1, tzinfo=utc),  # 02:00+01:00
+        datetime(2026, 10, 25, 1, 15, tzinfo=utc),  # 02:15+01:00
+        datetime(2026, 10, 25, 2, tzinfo=utc),  # 03:00+01:00
+    ],
+)
+def test_query_event_window_ending_around_dst_transition(
+    test_source_a: DBBeliefSource,
+    event_ends_before: datetime,
+    representation: str,
+):
+    """The events in a window are found, however the timezone of its bounds is expressed."""
+    sensor = create_ex_post_sensor()
+    event_starts = pd.date_range(
+        "2026-10-24 22:00Z", "2026-10-25 04:00Z", freq="15min", inclusive="left"
+    )
+    add_forecasts(
+        sensor, test_source_a, datetime(2026, 10, 24, 20, tzinfo=utc), event_starts
+    )
+    event_starts_after = datetime(2026, 10, 25, 0, 30, tzinfo=utc)  # 02:30+02:00
+    bdf = DBTimedBelief.search_session(
+        session=session,
+        sensor=sensor,
+        event_starts_after=as_bound(event_starts_after, representation),
+        event_ends_before=as_bound(event_ends_before, representation),
+        most_recent_beliefs_only=True,
+    )
+    expected_event_starts = pd.date_range(
+        event_starts_after, event_ends_before - timedelta(minutes=15), freq="15min"
+    )
+    assert list(bdf.index.get_level_values("event_start")) == list(
+        expected_event_starts
+    )
+
+
+@pytest.mark.parametrize("representation", BOUND_REPRESENTATIONS)
+def test_query_beliefs_before_shifted_across_dst_transition(
+    test_source_a: DBBeliefSource,
+    representation: str,
+):
+    """Beliefs formed before the belief time bound are found when its knowledge horizon shifts it across a DST transition.
+
+    For a day-ahead sensor, the rough belief time filter adds the 1-day knowledge horizon to the bound.
+    The day before the clocks go forward (Europe/Amsterdam, 2026-03-29), a day of wall-clock time is only 23 hours.
+    """
+    sensor = DBSensor(
+        name="day-ahead sensor",
+        event_resolution=timedelta(hours=1),
+        knowledge_horizon=(ex_ante, dict(ex_ante_horizon=timedelta(days=1))),
+    )
+    session.add(sensor)
+    session.flush()
+    beliefs_before = datetime(2026, 3, 28, 11, tzinfo=utc)  # 12:00+01:00
+    event_starts = pd.date_range("2026-03-29 10:00Z", periods=6, freq="1h")
+    for event_start in event_starts:
+        session.add(
+            DBTimedBelief(
+                source=test_source_a,
+                sensor=sensor,
+                event_value=1.0,
+                belief_time=beliefs_before - timedelta(minutes=30),
+                event_start=event_start.to_pydatetime(),
+            )
+        )
+    session.flush()
+    bdf = DBTimedBelief.search_session(
+        session=session,
+        sensor=sensor,
+        beliefs_before=as_bound(beliefs_before, representation),
+    )
+    assert len(bdf) == len(event_starts)
+
+
+@pytest.mark.parametrize("representation", BOUND_REPRESENTATIONS)
+def test_query_beliefs_after_shifted_across_dst_transition(
+    test_source_a: DBBeliefSource,
+    representation: str,
+):
+    """Beliefs formed after the belief time bound are found when its knowledge horizon shifts it across a DST transition.
+
+    For a day-ahead sensor, the rough belief time filter adds the 1-day knowledge horizon to the bound.
+    The day before the clocks go back (Europe/Amsterdam, 2026-10-25), a day of wall-clock time is 25 hours.
+    """
+    sensor = DBSensor(
+        name="day-ahead sensor",
+        event_resolution=timedelta(hours=1),
+        knowledge_horizon=(ex_ante, dict(ex_ante_horizon=timedelta(days=1))),
+    )
+    session.add(sensor)
+    session.flush()
+    beliefs_after = datetime(2026, 10, 24, 10, tzinfo=utc)  # 12:00+02:00
+    event_starts = pd.date_range("2026-10-25 11:00Z", periods=6, freq="1h")
+    for event_start in event_starts:
+        session.add(
+            DBTimedBelief(
+                source=test_source_a,
+                sensor=sensor,
+                event_value=1.0,
+                belief_time=beliefs_after + timedelta(minutes=30),
+                event_start=event_start.to_pydatetime(),
+            )
+        )
+    session.flush()
+    bdf = DBTimedBelief.search_session(
+        session=session,
+        sensor=sensor,
+        beliefs_after=as_bound(beliefs_after, representation),
+    )
+    assert len(bdf) == len(event_starts)
