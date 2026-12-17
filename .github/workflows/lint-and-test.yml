@@ -44,14 +44,14 @@ jobs:
       - name: Run viz tests
         if: ${{ ! matrix.skip-viz }}
         run: make test-viz
-    env:
+    env: &postgres-env
       PGHOST: 127.0.0.1
       PGPORT: 5432
       PGUSER: tbtest
       PGDB: tbtest
       PGPASSWORD: tbtest
 
-    services:
+    services: &postgres-service
       # Label used to access the service container
       postgres:
         # Docker Hub image
@@ -64,3 +64,28 @@ jobs:
           - 5432:5432
         # needed because the postgres container does not provide a healthcheck
         options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+
+  test-lowest:
+    needs: check
+    runs-on: ubuntu-latest
+    # The floors in pyproject.toml, on the oldest Python we support.
+    # Only the direct dependencies go to their floors; what they depend on gets its newest version that fits.
+    name: "Test lowest supported versions (on Python 3.10)"
+    steps:
+      - uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+      - uses: actions/checkout@v3
+      - name: Install the lowest versions our dependencies allow
+        # pytest is resolved together with our dependencies, so it cannot lift them above their floors (as make test-core would).
+        # --upgrade, so packages that come with the runner (packaging, say) do not keep their newer versions.
+        # --only-binary, because old sdists (of numpy, say) no longer build on a current toolchain.
+        run: |
+          pip install uv
+          uv pip install --system --upgrade --resolution lowest-direct --only-binary :all: -r pyproject.toml "pytest>=8"
+          uv pip install --system --no-deps -e .
+          pip freeze
+      - name: Run core tests
+        run: pytest --ignore test_forecast__ --ignore test_viz__
+    env: *postgres-env
+    services: *postgres-service

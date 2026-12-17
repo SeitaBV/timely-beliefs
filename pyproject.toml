@@ -33,23 +33,27 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 dependencies = [
-    "importlib_metadata",
-    "packaging",
-    "pytz",
-    "isodate",
+    # The floors below are the lowest versions our test suite passes with on Python 3.10;
+    # the lowest-versions job in .github/workflows/lint-and-test.yml keeps them honest.
+    "packaging>=20.0",
+    "pytz>=2020.1",
+    "isodate>=0.6.0",
     # https://github.com/SeitaBV/timely-beliefs/issues/234
     "openturns>=1.23",
 
     # Database support
     # SQLAlchemy 2.0 connects postgresql:// URLs through psycopg2, and SQLAlchemy 2.1 (Python >= 3.11) through psycopg 3,
     # so we install both drivers, and a plain postgresql:// URL works whichever SQLAlchemy version gets resolved.
-    "psycopg2-binary",
-    "psycopg[binary]",
+    "psycopg2-binary>=2.9.1",
+    "psycopg[binary]>=3.0.7",
     "SQLAlchemy>=2",
 
-    "numpy",
-    # https://github.com/SeitaBV/timely-beliefs/issues/148
-    "pandas >= 1.4.0, != 2.1.0, !=2.1.1",
+    # numpy 1.21.2 is the first with wheels for Python 3.10.
+    # pandas < 2.2.2 is built against numpy 1, so who pins an older pandas should also pin numpy < 2.
+    "numpy>=1.21.2",
+    # pandas 1.4.0 and 1.4.1 fail to apply a function to an empty group (e.g. BeliefsDataFrame.for_each_belief on an empty frame);
+    # for 2.1.0 and 2.1.1, see https://github.com/SeitaBV/timely-beliefs/issues/148
+    "pandas >= 1.4.2, != 2.1.0, !=2.1.1",
 ]
 dynamic = ["version"]
 
