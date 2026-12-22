@@ -49,7 +49,7 @@ dependencies = [
     "SQLAlchemy>=2",
 
     # numpy 1.21.2 is the first with wheels for Python 3.10.
-    # pandas < 2.2.2 is built against numpy 1, so who pins an older pandas should also pin numpy < 2.
+    # pandas < 2.2.2 is built against numpy 1, so whoever pins an older pandas should also pin numpy < 2.
     "numpy>=1.21.2",
     # pandas 1.4.0 and 1.4.1 fail to apply a function to an empty group (e.g. BeliefsDataFrame.for_each_belief on an empty frame);
     # for 2.1.0 and 2.1.1, see https://github.com/SeitaBV/timely-beliefs/issues/148
