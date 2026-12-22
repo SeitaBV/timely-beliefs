@@ -2411,14 +2411,17 @@ class BeliefsDataFrame(pd.DataFrame):
 
         if df.empty:
             # skip sktime, which expects a non-empty frame
-            y_pred = pd.Series(
-                data=np.nan,
-                index=belief_utils.initialize_index(
+            # A daily index steps by calendar days, so on a 23-hour day a 24-hour window would hold 2 events
+            index = (
+                pd.DatetimeIndex([event_start], name="event_start")
+                if event_start is not None
+                else belief_utils.initialize_index(
                     start=event_time_window[0],
                     end=event_time_window[1],
                     resolution=df.event_resolution,
-                ),
+                )
             )
+            y_pred = pd.Series(data=np.nan, index=index)
         else:
             # Simplify index
             df.index = df.index.droplevel(

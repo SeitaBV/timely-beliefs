@@ -6,7 +6,7 @@ import pytest
 import pytz
 from sktime.forecasting.naive import NaiveForecaster
 
-from timely_beliefs import BeliefsDataFrame, BeliefSource, Sensor
+from timely_beliefs import BeliefsDataFrame, BeliefSource, Sensor, TimedBelief
 from timely_beliefs.beliefs import utils as belief_utils
 from timely_beliefs.examples import get_example_df
 
@@ -90,3 +90,47 @@ def test_form_single_belief_across_dst_fallback():
     assert len(forecast) == 1
     actual = forecast.index.get_level_values("event_start")[0]
     assert actual.astimezone(pytz.utc) == datetime(2026, 10, 25, 0, tzinfo=pytz.utc)
+
+
+@pytest.mark.parametrize("empty", [True, False])
+@pytest.mark.parametrize(
+    "start, resolution",
+    [
+        # the second 02:00 of the backward transition
+        (datetime(2026, 10, 25, 2, fold=1), timedelta(hours=1)),
+        # the last quarter-hour of the first 02:00 hour
+        (datetime(2026, 10, 25, 2, 45), timedelta(minutes=15)),
+        # the hour before the forward transition
+        (datetime(2026, 3, 29, 1), timedelta(hours=1)),
+        # a 25-hour day and a 23-hour day
+        (datetime(2026, 10, 25), timedelta(days=1)),
+        (datetime(2026, 3, 29), timedelta(days=1)),
+    ],
+)
+def test_form_single_belief_around_dst_transitions(start, resolution, empty):
+    """A single event start should give a single forecast, with and without data to forecast from."""
+    start = start.replace(tzinfo=ZoneInfo("Europe/Amsterdam"))
+    start_utc = start.astimezone(pytz.utc)
+    belief_time = start_utc - timedelta(days=2)
+    sensor = Sensor(name="Availability", unit="%", event_resolution=resolution)
+    df = BeliefsDataFrame(sensor=sensor)
+    if not empty:
+        source = BeliefSource("Source A")
+        df = BeliefsDataFrame(
+            [
+                TimedBelief(
+                    sensor,
+                    source,
+                    value,
+                    event_start=start_utc - timedelta(days=9) + value * resolution,
+                    belief_time=belief_time,
+                )
+                for value in range(3)
+            ]
+        )
+    forecast = df.form_beliefs(
+        belief_time=belief_time, source=BeliefSource("Source C"), event_start=start
+    )
+
+    event_starts = forecast.index.get_level_values("event_start")
+    assert [t.astimezone(pytz.utc) for t in event_starts] == [start_utc]
