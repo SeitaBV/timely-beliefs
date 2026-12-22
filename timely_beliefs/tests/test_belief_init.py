@@ -230,10 +230,13 @@ def test_belief_timing_across_dst_transition(
     assert belief.knowledge_time.astimezone(utc) == knowledge_time
     assert belief.belief_time.astimezone(utc) == belief_time
     assert belief.event_end.astimezone(utc) == event_start + sensor.event_resolution
-    # The derived times stay in the timezone of the event start
+    # The derived times stay in the timezone of the event start (a pytz datetime also keeps its UTC offset)
     tz = belief.event_start.tzinfo
     for derived_time in (belief.knowledge_time, belief.belief_time, belief.event_end):
-        assert derived_time.utcoffset() == derived_time.astimezone(tz).utcoffset()
+        if representation == "pytz datetime":
+            assert derived_time.tzinfo is tz
+        else:
+            assert derived_time.utcoffset() == derived_time.astimezone(tz).utcoffset()
 
 
 @pytest.mark.parametrize(

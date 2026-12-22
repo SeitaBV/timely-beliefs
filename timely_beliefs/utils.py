@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
 import pandas as pd
+import pytz
 from pandas.tseries.frequencies import to_offset
 
 
@@ -109,10 +110,15 @@ def shift_datetime(dt: datetime, td: timedelta) -> datetime:
     whenever the result crosses a DST transition (see also parse_datetime_bound).
     Here, the shift is done in UTC, after which the result is converted back to the original timezone.
 
+    A pytz timezone is the exception: its tzinfo has a constant UTC offset, so adding a timedelta is absolute already.
+    The result then keeps the UTC offset of dt, also if another offset is valid at the shifted time.
+
     :param dt: timezone-aware datetime
     :param td: timedelta to add (use a negative timedelta to shift back in time)
     :return: timezone-aware datetime in the timezone of dt
     """
+    if isinstance(dt.tzinfo, pytz.BaseTzInfo):
+        return dt + td
     return (to_utc(dt) + td).astimezone(dt.tzinfo)
 
 
