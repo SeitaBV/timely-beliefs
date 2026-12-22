@@ -1032,6 +1032,18 @@ def resample_events(
     return df.reset_index()
 
 
+def convert_mixed_offsets_to_utc(s: pd.Series) -> pd.Series:
+    """Convert a series of timezone aware datetimes with a mixed offset to UTC.
+
+    With utc=True, pandas silently takes naive datetimes to be in UTC.
+    We refuse those instead, for example, date cells in a spreadsheet column that also has texts with an offset.
+    """
+    converted = pd.to_datetime(s, utc=True)
+    if any(isinstance(dt, datetime) and dt.tzinfo is None for dt in s.dropna()):
+        raise ValueError("Cannot mix timezone aware with timezone naive datetimes.")
+    return converted
+
+
 def convert_to_timezone(
     s: pd.Series, timezone_to_convert_to: str, timezone_to_localize_to: str | None
 ) -> pd.Series:
@@ -1043,16 +1055,17 @@ def convert_to_timezone(
     :param timezone_to_convert_to:      timezone to which all datetimes are converted
     :param timezone_to_localize_to:     optional timezone for localizing timezone naive datetimes
     :raises:                            TypeError in case naive datetimes are passed without a timezone to localize to
+    :raises:                            ValueError in case naive datetimes are mixed with timezone aware datetimes
     """
     # Convert to datetime (works for timezone naive datetimes, and timezone aware datetime with a shared offset)
     try:
         s = pd.to_datetime(s)
     except ValueError:
         # Since pandas 3, datetimes with a mixed offset (e.g. across a DST transition) raise instead of becoming objects
-        s = pd.to_datetime(s, utc=True)
+        s = convert_mixed_offsets_to_utc(s)
     if s.dtype == "object":
         # Reattempt conversion for timezone aware datetimes with a mixed offset (pandas<3)
-        s = pd.to_datetime(s, utc=True)
+        s = convert_mixed_offsets_to_utc(s)
     if s.dt.tz is None:
         if timezone_to_localize_to is None:
             raise TypeError(

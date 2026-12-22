@@ -7,6 +7,7 @@ import pytest
 import pytz
 
 import timely_beliefs as tb
+from timely_beliefs.beliefs.utils import convert_to_timezone
 from timely_beliefs.examples import get_example_df, get_examples_path
 from timely_beliefs.tests.utils import assert_metadata_is_retained
 
@@ -801,3 +802,20 @@ def test_load_data_with_mixed_offsets(tmp_path):
         pd.Timestamp("2024-10-27T01:00", tz="UTC"),
     ]
     assert list(df["event_value"]) == [31, 27.6, 15.6, 13.4]
+
+
+@pytest.mark.parametrize("aware_first", [True, False])
+def test_convert_to_timezone_refuses_aware_with_naive(aware_first):
+    """Test that naive datetimes among timezone aware ones are refused, rather than silently taken to be in UTC.
+
+    For example, a spreadsheet column with both date cells (naive datetimes) and texts with an offset.
+    """
+    datetimes = ["2024-10-27T02:00:00+02:00", datetime(2024, 10, 27, 5)]
+    if not aware_first:
+        datetimes.reverse()
+    with pytest.raises(ValueError, match="Cannot mix"):
+        convert_to_timezone(
+            pd.Series(datetimes, dtype="object"),
+            timezone_to_convert_to="Europe/Amsterdam",
+            timezone_to_localize_to="Europe/Amsterdam",
+        )
