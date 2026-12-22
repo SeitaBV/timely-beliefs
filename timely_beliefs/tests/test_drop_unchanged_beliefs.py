@@ -198,6 +198,11 @@ def test_a_value_that_changes_back_within_the_frame_is_kept():
     ]
 
 
+def _in_microseconds(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """The index in microsecond resolution; pandas < 2 only has nanoseconds, so there the index stays as it is."""
+    return index.as_unit("us") if hasattr(index, "as_unit") else index
+
+
 def test_mixed_timezone_and_resolution():
     """Candidates and stored beliefs may use other time zones and datetime resolutions."""
     stored = _beliefs([(0, 0, A, 0.5, 1.0), (1, 0, A, 0.5, 2.0)])
@@ -205,10 +210,10 @@ def test_mixed_timezone_and_resolution():
     stored = tb_utils.replace_multi_index_level(
         stored,
         "event_start",
-        stored.event_starts.tz_convert("Europe/Amsterdam").as_unit("us"),
+        _in_microseconds(stored.event_starts.tz_convert("Europe/Amsterdam")),
     )
     stored = tb_utils.replace_multi_index_level(
-        stored, "belief_time", stored.belief_times.as_unit("us")
+        stored, "belief_time", _in_microseconds(stored.belief_times)
     )
     result = _drop_unchanged_beliefs_compared_to(candidates, stored)
     assert [r[4] for r in _rows(result)] == [3.0]
