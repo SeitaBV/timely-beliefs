@@ -1045,9 +1045,13 @@ def convert_to_timezone(
     :raises:                            TypeError in case naive datetimes are passed without a timezone to localize to
     """
     # Convert to datetime (works for timezone naive datetimes, and timezone aware datetime with a shared offset)
-    s = pd.to_datetime(s)
+    try:
+        s = pd.to_datetime(s)
+    except ValueError:
+        # Since pandas 3, datetimes with a mixed offset (e.g. across a DST transition) raise instead of becoming objects
+        s = pd.to_datetime(s, utc=True)
     if s.dtype == "object":
-        # Reattempt conversion for timezone aware datetimes with a mixed offset
+        # Reattempt conversion for timezone aware datetimes with a mixed offset (pandas<3)
         s = pd.to_datetime(s, utc=True)
     if s.dt.tz is None:
         if timezone_to_localize_to is None:
