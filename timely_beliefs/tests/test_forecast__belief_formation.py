@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
@@ -74,3 +75,18 @@ def test_form_nan_belief_on_empty_frame():
     )
     assert len(df_out) == len(df_in) + 24
     assert all(df_out.isnull())
+
+
+def test_form_single_belief_across_dst_fallback():
+    """The first 02:00 in Amsterdam should forecast only one of the two hours."""
+    sensor = Sensor(name="Availability", unit="%", event_resolution=timedelta(hours=1))
+    start = datetime(2026, 10, 25, 2, tzinfo=ZoneInfo("Europe/Amsterdam"))
+    forecast = BeliefsDataFrame(sensor=sensor).form_beliefs(
+        belief_time=datetime(2026, 10, 24, tzinfo=pytz.utc),
+        source=BeliefSource("Source C"),
+        event_start=start,
+    )
+
+    assert len(forecast) == 1
+    actual = forecast.index.get_level_values("event_start")[0]
+    assert actual.astimezone(pytz.utc) == datetime(2026, 10, 25, 0, tzinfo=pytz.utc)

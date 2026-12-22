@@ -2374,7 +2374,11 @@ class BeliefsDataFrame(pd.DataFrame):
                 raise ValueError(
                     "Cannot pass both an event start and event start window."
                 )
-            event_time_window = (event_start, event_start + self.event_resolution)
+            event_start = tb_utils.parse_datetime_like(event_start, "event_start")
+            event_time_window = (
+                event_start,
+                tb_utils.shift_datetime(event_start, self.event_resolution),
+            )
 
         # Check assumptions
         if self.sensor.knowledge_time(event_time_window[0]) < belief_time:
