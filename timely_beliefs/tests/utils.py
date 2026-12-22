@@ -1,10 +1,42 @@
-from datetime import timedelta
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Union
+from zoneinfo import ZoneInfo
 
 import numpy as np
+import pandas as pd
+import pytz
 
 import timely_beliefs as tb
 from timely_beliefs.beliefs.classes import METADATA
+
+# The night of a backward DST transition in Europe/Amsterdam: 02:00-03:00 local time occurs twice.
+# 2026-10-25 00:00Z is 02:00+02:00 (the first occurrence), and 01:00Z is 02:00+01:00 (the second).
+AMS = "Europe/Amsterdam"
+BOUND_REPRESENTATIONS = [
+    "utc",
+    "fixed offset",
+    "pd.Timestamp in region",
+    "zoneinfo datetime",
+    "pytz datetime",
+]
+
+
+def as_bound(utc_dt: datetime, representation: str) -> datetime | pd.Timestamp:
+    """Express the same instant in the various timezone-aware ways a caller might use."""
+    if representation == "utc":
+        return utc_dt
+    if representation == "fixed offset":
+        offset = pd.Timestamp(utc_dt).tz_convert(AMS).utcoffset()
+        return utc_dt.astimezone(timezone(offset))
+    if representation == "pd.Timestamp in region":
+        return pd.Timestamp(utc_dt).tz_convert(AMS)
+    if representation == "zoneinfo datetime":
+        return utc_dt.astimezone(ZoneInfo(AMS))
+    if representation == "pytz datetime":
+        return utc_dt.astimezone(pytz.timezone(AMS))
+    raise NotImplementedError(representation)
 
 
 def equal_lists(list_a: Union[list, np.ndarray], list_b: Union[list, np.ndarray]):

@@ -13,7 +13,7 @@ from timely_beliefs.sensors.utils import (
     eval_verified_knowledge_horizon_fnc,
     jsonify_time_dict,
 )
-from timely_beliefs.utils import enforce_tz
+from timely_beliefs.utils import enforce_tz, shift_datetime, to_utc
 
 
 class Sensor(object):
@@ -75,6 +75,9 @@ class Sensor(object):
         event_resolution: timedelta | None = None,
     ) -> timedelta | pd.TimedeltaIndex:
         event_start = enforce_tz(event_start, "event_start")
+        if isinstance(event_start, datetime):
+            # Subtracting two datetimes that share a tzinfo is wall-clock arithmetic, so use UTC
+            event_start = to_utc(event_start)
         if event_resolution is None:
             event_resolution = self.event_resolution
         return eval_verified_knowledge_horizon_fnc(
@@ -93,7 +96,11 @@ class Sensor(object):
         event_start = enforce_tz(event_start, "event_start")
         if event_resolution is None:
             event_resolution = self.event_resolution
-        return event_start - self.knowledge_horizon(event_start, event_resolution)
+        knowledge_horizon = self.knowledge_horizon(event_start, event_resolution)
+        if isinstance(event_start, datetime):
+            # Shift in absolute time (also across a DST transition), keeping the timezone of the event start
+            return shift_datetime(event_start, -knowledge_horizon)
+        return event_start - knowledge_horizon
 
     def __repr__(self):
         return "<Sensor: %s>" % self.name

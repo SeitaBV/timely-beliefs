@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
 import pandas as pd
+import pytz
 from pandas.tseries.frequencies import to_offset
 
 
@@ -89,6 +90,36 @@ def parse_datetime_bound(
     :return: timezone-aware datetime in UTC
     """
     return parse_datetime_like(dt, variable_name).astimezone(timezone.utc)
+
+
+def to_utc(dt: datetime) -> datetime:
+    """Convert a timezone-aware datetime.datetime to UTC.
+
+    Subtracting two datetimes that share a tzinfo is wall-clock arithmetic,
+    which for a zoneinfo.ZoneInfo (the default tzinfo of pandas 3) is off by an hour
+    whenever there is a DST transition between them. In UTC, the difference is absolute.
+    """
+    return dt.astimezone(timezone.utc)
+
+
+def shift_datetime(dt: datetime, td: timedelta) -> datetime:
+    """Shift a timezone-aware datetime.datetime by a timedelta in absolute time, keeping its timezone.
+
+    Adding a timedelta to a datetime.datetime is wall-clock arithmetic within its tzinfo,
+    which for a zoneinfo.ZoneInfo (the default tzinfo of pandas 3) is off by an hour
+    whenever the result crosses a DST transition (see also parse_datetime_bound).
+    Here, the shift is done in UTC, after which the result is converted back to the original timezone.
+
+    A pytz timezone is the exception: its tzinfo has a constant UTC offset, so adding a timedelta is absolute already.
+    The result then keeps the UTC offset of dt, also if another offset is valid at the shifted time.
+
+    :param dt: timezone-aware datetime
+    :param td: timedelta to add (use a negative timedelta to shift back in time)
+    :return: timezone-aware datetime in the timezone of dt
+    """
+    if isinstance(dt.tzinfo, pytz.BaseTzInfo):
+        return dt + td
+    return (to_utc(dt) + td).astimezone(dt.tzinfo)
 
 
 def enforce_tz(
