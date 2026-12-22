@@ -30,6 +30,8 @@ We define the resolution to be a fixed property of the sensor. For example:
 In `timely-beliefs`, we make a distinction between two temporal concepts:
 
 - **`event_resolution`**: The duration of an individual event (`event_end - event_start`). It is an intrinsic property of the sensor representing the integration window over which a physical or economic quantity is measured or defined (e.g. 15-minute average power, 3-second wind speed, or `0` for instantaneous temperature).
+  For daily, monthly or yearly events, use a `NominalDuration`, which tells a calendar day from 24 hours and a calendar month from 30 days, e.g. `tb.NominalDuration.from_isoformat("P1M")`.
+  It is still a `timedelta` (in which a month counts as 30 days), and it is what a sensor loaded from the database has as its `event_resolution`.
 - **`event_frequency`**: The duration between consecutive event observations in a time series (i.e. how often events are recorded or spaced in time).
 
 ### Four common configurations

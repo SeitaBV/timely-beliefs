@@ -4,10 +4,11 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 import pandas as pd
-from sqlalchemy import JSON, Column, Integer, Interval, String
+from sqlalchemy import JSON, Column, Integer, String
 from sqlalchemy.ext.hybrid import hybrid_method
 
 from timely_beliefs.db_base import Base
+from timely_beliefs.nominal_duration import NominalInterval
 from timely_beliefs.sensors.func_store import knowledge_horizons
 from timely_beliefs.sensors.utils import (
     eval_verified_knowledge_horizon_fnc,
@@ -118,7 +119,9 @@ class SensorDBMixin(Sensor):
     name = Column(String(120), nullable=False, default="")
     unit = Column(String(80), nullable=False, default="")
     timezone = Column(String(80), nullable=False, default="UTC")
-    event_resolution = Column(Interval(), nullable=False, default=timedelta(hours=0))
+    event_resolution = Column(
+        NominalInterval(), nullable=False, default=timedelta(hours=0)
+    )
     knowledge_horizon_fnc = Column(
         String(80), nullable=False, default=knowledge_horizons.ex_post.__name__
     )

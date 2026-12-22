@@ -8,6 +8,8 @@ import pandas as pd
 import pytz
 from pandas.tseries.frequencies import to_offset
 
+from timely_beliefs.nominal_duration import NominalDuration
+
 
 def parse_timedelta_like(
     td: timedelta | str | pd.Timedelta,
@@ -156,18 +158,36 @@ def enforce_tz(
 
 def resolution_to_offset(
     resolution: timedelta | pd.Timedelta,
-) -> timedelta | pd.Timedelta | pd.offsets.Day:
-    """Turn a resolution into the offset that pandas steps by when resampling, grouping or building date ranges, counting whole days as calendar days.
+) -> timedelta | pd.Timedelta | pd.DateOffset:
+    """Turn a resolution into the offset that pandas steps by when building date ranges, counting whole days as calendar days.
 
     Pandas 3 reads a timedelta of a whole number of days as a fixed number of 24 hours,
     so days would no longer start at midnight after a DST transition.
     Pandas 2 read such a timedelta as calendar days, and so does a Day offset in either version.
-    Until a resolution can tell a nominal day from 24 hours (see #141), every whole number of days counts as calendar days.
+    A NominalDuration knows its calendar units, so it tells a calendar day from 24 hours, and a calendar month from 30 days.
+    For any other timedelta, every whole number of days counts as calendar days.
+    For resampling and grouping, use resolution_to_bins instead.
     """
+    if isinstance(resolution, NominalDuration):
+        return resolution.to_offset()
     td = pd.Timedelta(resolution)
     if td.days > 0 and td == pd.Timedelta(days=td.days):
         return pd.offsets.Day(td.days)
     return resolution
+
+
+def resolution_to_bins(
+    resolution: timedelta | pd.Timedelta,
+) -> timedelta | pd.Timedelta | pd.DateOffset:
+    """Turn a resolution into the offset that pandas resamples or groups by, given that it cannot do so by a DateOffset of months.
+
+    Calendar months become bins that start on the first day of the month.
+    """
+    if isinstance(resolution, NominalDuration):
+        months, days, time = resolution.parts
+        if months and not days and not time:
+            return pd.offsets.MonthBegin(months)
+    return resolution_to_offset(resolution)
 
 
 def infer_frequency(index: pd.DatetimeIndex) -> pd.DateOffset | None:
