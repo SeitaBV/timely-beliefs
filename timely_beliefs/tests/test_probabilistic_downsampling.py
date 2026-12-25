@@ -252,3 +252,22 @@ def test_multivariate_aggregation_with_unmatched_bins_and_dependence(
         n_draws=1000,
     )
     assert len(cdf_p_2) == 1000
+
+
+def test_equalize_bins_with_equal_bin_size():
+    """With equal bin sizes, the bins should still cover all marginal outcomes."""
+    marginal_cdfs_v = [[0.0, 0.5, 1.0], [0.25, 0.75, 1.0]]
+    marginal_cdfs_p = [[0.2, 0.6, 1.0], [0.5, 0.9, 1.0]]
+
+    values, cdfs_p = equalize_bins(
+        marginal_cdfs_v, marginal_cdfs_p, equal_bin_size=True
+    )
+    np.testing.assert_allclose(values, [0, 0.25, 0.5, 0.75, 1])
+    np.testing.assert_allclose(
+        cdfs_p, [[0.2, 0.2, 0.6, 0.6, 1.0], [0, 0.5, 0.5, 0.9, 1.0]]
+    )
+
+    # Outcomes that are not evenly spaced get a common step size
+    values, cdfs_p = equalize_bins([[1, 2, 5]], [[0.1, 0.5, 1.0]], equal_bin_size=True)
+    np.testing.assert_allclose(values, [1, 2, 3, 4, 5])
+    np.testing.assert_allclose(cdfs_p, [[0.1, 0.5, 0.5, 0.5, 1.0]])

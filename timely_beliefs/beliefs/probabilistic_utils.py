@@ -390,15 +390,15 @@ def equalize_bins(
     else:
         import functools
         import math
-
-        import Fraction
+        from fractions import Fraction
 
         values = np.array(cdf_values).flatten()
         v_min = np.min(values)
         v_max = np.max(values)
         v = [Fraction(x).limit_denominator().denominator for x in values]
         dv = 1 / functools.reduce(lambda a, b: a * b // math.gcd(a, b), v)
-        values = np.linspace(v_min, v_max, int((v_max - v_min) // dv))
+        # Both ends are bin values, so there is one more value than there are steps
+        values = np.linspace(v_min, v_max, round((v_max - v_min) / dv) + 1)
     return (
         values,
         np.array(
