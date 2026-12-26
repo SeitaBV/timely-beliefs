@@ -301,6 +301,65 @@ def test_downsample_probabilistic(df_4323, test_source_a: BeliefSource):
     assert cdf_p[4] - cdf_p[3] == approx((1.0 - 0.5) ** 2)  # 1 for the 5th
 
 
+def probabilistic_beliefs_with_one_belief_time() -> BeliefsDataFrame:
+    """Two hourly events, each with a 50% chance of 1 and a 50% chance of 2, all believed at the same time."""
+    return BeliefsDataFrame(
+        pd.DataFrame(
+            [
+                (event_start, pd.Timestamp("2024-12-01", tz="UTC"), "a", cp, value)
+                for event_start in pd.date_range(
+                    "2025-01-01", periods=2, freq="1h", tz="UTC"
+                )
+                for cp, value in [(0.5, 1.0), (1.0, 2.0)]
+            ],
+            columns=[
+                "event_start",
+                "belief_time",
+                "source",
+                "cumulative_probability",
+                "event_value",
+            ],
+        ),
+        sensor=Sensor("test", event_resolution=timedelta(hours=1)),
+    )
+
+
+@pytest.mark.parametrize("keep_only_most_recent_belief", [False, True])
+def test_downsample_probabilistic_with_one_belief_time(keep_only_most_recent_belief):
+    """The distribution is kept if all probabilistic beliefs share one belief time."""
+    df = probabilistic_beliefs_with_one_belief_time().resample_events(
+        timedelta(hours=2),
+        keep_only_most_recent_belief=keep_only_most_recent_belief,
+    )
+    assert df.event_resolution == timedelta(hours=2)
+    # 25% chance of (1, 1), 50% chance of (1, 2) or (2, 1), and 25% chance of (2, 2)
+    cdf_p = df.index.get_level_values("cumulative_probability")
+    assert list(cdf_p) == approx([0.25, 0.75, 1])
+    assert list(df["event_value"]) == approx([1, 1.5, 2])
+
+
+def test_upsample_probabilistic_with_one_belief_time():
+    """Each sub-event gets the distribution of the original event."""
+    df = probabilistic_beliefs_with_one_belief_time().resample_events(
+        timedelta(minutes=30)
+    )
+    assert df.event_resolution == timedelta(minutes=30)
+    assert df.lineage.number_of_events == 4
+    cdf_p = df.index.get_level_values("cumulative_probability")
+    assert list(cdf_p) == approx([0.5, 1] * 4)
+    assert list(df["event_value"]) == approx([1, 2] * 4)
+
+
+def test_upsample_probabilistic_with_one_belief_time_to_instantaneous():
+    """The boundary policy still applies when resampling to instantaneous events."""
+    df = probabilistic_beliefs_with_one_belief_time()
+    df["event_value"] += [4, 4, 0, 0]
+    df = df.resample_events(timedelta(0), boundary_policy="max")
+    assert df.event_resolution == timedelta(0)
+    # The boundary at 01:00 takes the values of the first event, which are higher
+    assert list(df["event_value"]) == approx([5, 6, 5, 6, 1, 2])
+
+
 # def test_downsample_probabilistic_with_autocorrelation(df_4323):
 #     """Test downsampling probabilistic beliefs with autocorrelation (apply a copula)."""
 #     df = df_4323
