@@ -56,7 +56,11 @@ from timely_beliefs.beliefs import utils as belief_utils
 from timely_beliefs.beliefs.materialized_views import get_most_recent_beliefs_mview
 from timely_beliefs.beliefs.utils import is_pandas_structure, is_tb_structure, meta_repr
 from timely_beliefs.db_base import Base
-from timely_beliefs.nominal_duration import NominalDuration, calendar_end
+from timely_beliefs.nominal_duration import (
+    NominalDuration,
+    calendar_end,
+    localize_index,
+)
 from timely_beliefs.sensors import utils as sensor_utils
 from timely_beliefs.sensors.classes import DBSensor, Sensor, SensorDBMixin
 from timely_beliefs.sensors.func_store.knowledge_horizons import ex_ante, ex_post
@@ -2489,6 +2493,11 @@ class BeliefsDataFrame(pd.DataFrame):
 
         df = self
 
+        # Step through the calendar of the sensor, in case of calendar units
+        tz = event_time_window[0].tzinfo
+        is_nominal = isinstance(df.event_resolution, NominalDuration)
+        calendar_tz = (self._calendar_timezone or tz) if is_nominal else pytz.utc
+
         # Do NOT use future data to predict NOR to fit
         belief_horizon_in_index = False
         if "belief_horizon" in df.index.names:
@@ -2503,10 +2512,10 @@ class BeliefsDataFrame(pd.DataFrame):
                 pd.DatetimeIndex([event_start], name="event_start")
                 if event_start is not None
                 else belief_utils.initialize_index(
-                    start=event_time_window[0],
-                    end=event_time_window[1],
+                    start=pd.Timestamp(event_time_window[0]).tz_convert(calendar_tz),
+                    end=pd.Timestamp(event_time_window[1]).tz_convert(calendar_tz),
                     resolution=df.event_resolution,
-                )
+                ).tz_convert(tz)
             )
             y_pred = pd.Series(data=np.nan, index=index)
         else:
@@ -2515,13 +2524,13 @@ class BeliefsDataFrame(pd.DataFrame):
                 [lvl for lvl in df.index.names if lvl != "event_start"]
             )
 
-            # Convert to local time in UTC, which sktime expects
-            tz = event_time_window[0].tzinfo
-            utc = pytz.utc
+            # Convert to naive datetimes, which sktime expects: in UTC, or in local time in case of calendar units,
+            # because only there do these events have a regular frequency
             event_time_window = tuple(
-                dt.astimezone(utc).replace(tzinfo=None) for dt in event_time_window
+                pd.Timestamp(dt).tz_convert(calendar_tz).tz_localize(None)
+                for dt in event_time_window
             )
-            df.index = df.index.tz_convert(utc).tz_localize(None)
+            df.index = df.index.tz_convert(calendar_tz).tz_localize(None)
 
             # Resample to the resolution the data already has, just to set the index frequency, which sktime expects
             # The new index ends just before the start of the first forecast (which may introduce trailing NaN values),
@@ -2553,7 +2562,7 @@ class BeliefsDataFrame(pd.DataFrame):
                 raise NotImplementedError("Consider opening a GitHub issue.")
 
             # Relocalize to requested timezone
-            y_pred.index = y_pred.index.tz_localize("utc").tz_convert(tz)
+            y_pred.index = localize_index(y_pred.index, calendar_tz).tz_convert(tz)
 
         # Prepare results as BeliefsDataframe
         new_df = BeliefsDataFrame(

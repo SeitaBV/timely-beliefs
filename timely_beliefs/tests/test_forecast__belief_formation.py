@@ -134,3 +134,56 @@ def test_form_single_belief_around_dst_transitions(start, resolution, empty):
 
     event_starts = forecast.index.get_level_values("event_start")
     assert [t.astimezone(pytz.utc) for t in event_starts] == [start_utc]
+
+
+@pytest.mark.parametrize("tz", ["Europe/Amsterdam", "UTC"])
+@pytest.mark.parametrize("empty", [True, False])
+@pytest.mark.parametrize(
+    "resolution, freq, first, start, expected",
+    [
+        # the clock change is in the data
+        ("P1D", "D", "2026-03-20", "2026-04-02", ["2026-04-02", "2026-04-03"]),
+        # the clock change is in the forecast
+        ("P1D", "D", "2026-03-20", "2026-03-29", ["2026-03-29", "2026-03-30"]),
+        ("P1M", "MS", "2026-01-01", "2026-07-01", ["2026-07-01", "2026-08-01"]),
+        (
+            "P1Y",
+            pd.offsets.YearBegin(),
+            "2021-01-01",
+            "2024-01-01",
+            ["2024-01-01", "2025-01-01"],
+        ),
+    ],
+)
+def test_form_beliefs_by_the_calendar(
+    resolution, freq, first, start, expected, empty, tz
+):
+    """Forecasts should follow the last event, and start with a day, month or year of the sensor."""
+    amsterdam = "Europe/Amsterdam"
+    sensor = Sensor("test", timezone=amsterdam, event_resolution=resolution)
+    df = BeliefsDataFrame(sensor=sensor)
+    event_starts = pd.date_range(first, start, freq=freq, tz=amsterdam)
+    if not empty:
+        event_starts = event_starts[:-1]
+        df = BeliefsDataFrame(
+            pd.Series(range(len(event_starts)), index=event_starts, dtype=float),
+            sensor=sensor,
+            source=BeliefSource("Source A"),
+            belief_time=pd.Timestamp("2020-01-01", tz=tz),
+        ).convert_timezone_of_event_timing_index(tz)
+    start = pd.Timestamp(start, tz=amsterdam)
+    forecast = df.form_beliefs(
+        belief_time=pd.Timestamp("2020-01-02", tz=tz),
+        source=BeliefSource("Source C"),
+        event_time_window=(
+            start.tz_convert(tz),
+            (start + 2 * sensor.event_resolution).tz_convert(tz),
+        ),
+    )
+    assert list(forecast.event_starts) == [
+        pd.Timestamp(event_start, tz=amsterdam) for event_start in expected
+    ]
+    if empty:
+        assert forecast["event_value"].isna().all()
+    else:
+        assert set(forecast["event_value"]) == {len(event_starts) - 1}

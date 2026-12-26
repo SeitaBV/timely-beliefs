@@ -117,6 +117,19 @@ def format_iso_duration(duration: timedelta | NominalDuration) -> str:
     return f"P{date_part}" + (f"T{time_part}" if time_part else "")
 
 
+def localize_index(index: pd.DatetimeIndex, tz) -> pd.DatetimeIndex:
+    """Localize naive datetimes that were found by stepping through the calendar.
+
+    Like in Postgres, a step into the hour that a clock change skips ends an hour later,
+    and a step into the hour that a clock change repeats ends in its second occurrence.
+    """
+    return index.tz_localize(
+        tz,
+        nonexistent=timedelta(hours=1),
+        ambiguous=np.zeros(len(index), dtype=bool),
+    )
+
+
 @dataclass(frozen=True)
 class NominalDuration:
     """A number of calendar months and calendar days, plus possibly an amount of time, such as P1M or P1D.
@@ -198,11 +211,7 @@ class NominalDuration:
         )
 
     def _shift(self, dt, sign: int):
-        """Step through the calendar of the timezone of the given datetime(s), forward (sign=1) or back (sign=-1).
-
-        Like in Postgres, a step into the hour that a clock change skips ends an hour later,
-        and a step into the hour that a clock change repeats ends in its second occurrence.
-        """
+        """Step through the calendar of the timezone of the given datetime(s), forward (sign=1) or back (sign=-1)."""
         if isinstance(dt, datetime):
             shifted = self._shift(pd.DatetimeIndex([dt]), sign)[0]
             return shifted if isinstance(dt, pd.Timestamp) else shifted.to_pydatetime()
@@ -221,11 +230,7 @@ class NominalDuration:
             if n := getattr(self, unit):
                 index = index + pd.DateOffset(**{unit: sign * n})
         if tz is not None:
-            index = index.tz_localize(
-                tz,
-                nonexistent=timedelta(hours=1),
-                ambiguous=np.zeros(len(index), dtype=bool),
-            )
+            index = localize_index(index, tz)
         if sign > 0:
             index = index + self.time
         return index
