@@ -948,7 +948,7 @@ def read_csv(  # noqa C901
 
     # Only check if we have at least 3 rows to compare intervals
     if len(event_starts) > 2 and sensor.event_resolution != timedelta(0):
-        diffs = pd.to_datetime(event_starts).diff().dropna()
+        diffs = get_event_intervals(event_starts, sensor.event_resolution)
 
         if not diffs.empty:
             # Most common time step
@@ -966,6 +966,8 @@ def read_csv(  # noqa C901
                 # Just show the first problematic start to keep error readable
                 first_problematic_start = event_starts.loc[irregular.index[0]]
 
+                if not isinstance(mode_diff, timedelta):
+                    mode_diff = f"{mode_diff:.0f} calendar months"
                 raise ValueError(
                     "Could not infer a regular event frequency from the data. "
                     f"Most common frequency: {mode_diff}. "
@@ -982,6 +984,28 @@ def read_csv(  # noqa C901
         bdf = apply_transformations(bdf, transformations)
 
     return bdf
+
+
+def get_event_intervals(
+    event_starts: pd.Series, resolution: timedelta | NominalDuration
+) -> pd.Series:
+    """Get the intervals between subsequent event starts, given in the timezone of the sensor.
+
+    For a resolution with calendar units, these are intervals on the calendar, on which each month is as long as the next,
+    just like each day. In case of calendar months, the interval is given as a number of months,
+    unless the events do not all start at the same moment of the month.
+    """
+    event_starts = pd.to_datetime(event_starts)
+    if isinstance(resolution, NominalDuration):
+        event_starts = event_starts.dt.tz_localize(None)
+        if resolution.months:
+            months = 12 * event_starts.dt.year + event_starts.dt.month
+            since_start_of_month = event_starts - event_starts.dt.to_period(
+                "M"
+            ).dt.to_timestamp().astype(event_starts.dtype)
+            if since_start_of_month.nunique() == 1:
+                return months.diff().dropna()
+    return event_starts.diff().dropna()
 
 
 def apply_transformations(
