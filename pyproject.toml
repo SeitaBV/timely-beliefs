@@ -33,6 +33,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 dependencies = [
+    # We no longer import importlib_metadata ourselves, but released FlexMeasures versions (up to 1.1.x) and several plugins do, without declaring it.
+    # Dropping it here would stop new installs of those from importing.
+    "importlib_metadata>=1.0",
     # The floors below are the lowest versions our test suite passes with on Python 3.10;
     # the lowest-versions job in .github/workflows/lint-and-test.yml keeps them honest.
     "packaging>=20.0",
