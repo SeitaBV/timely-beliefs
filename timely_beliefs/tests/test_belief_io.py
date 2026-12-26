@@ -804,6 +804,51 @@ def test_load_data_with_mixed_offsets(tmp_path):
     assert list(df["event_value"]) == [31, 27.6, 15.6, 13.4]
 
 
+@pytest.mark.parametrize("with_belief_time", [True, False])
+def test_load_day_first_data_with_mixed_offsets(tmp_path, with_belief_time):
+    """Test that dayfirst also applies to datetimes with a mixed offset, in both datetime columns.
+
+    The clock changes on 27 October 2024, and 3 November can be mistaken for March 11.
+    """
+    rows = [
+        ("27/10/2024 02:00+0200", "26/10/2024 12:00+0200", 1),
+        ("27/10/2024 02:00+0100", "26/10/2024 12:00+0200", 2),
+        ("03/11/2024 02:00+0100", "02/11/2024 12:00+0100", 3),
+    ]
+    path = tmp_path / "day_first.csv"
+    path.write_text(
+        "event_start,belief_time,event_value\n"
+        + "".join(",".join(map(str, row)) + "\n" for row in rows)
+    )
+    df = tb.read_csv(
+        path=str(path),
+        timezone="Europe/Amsterdam",
+        sensor=tb.Sensor("Sensor X", timezone="Europe/Amsterdam"),
+        source=tb.BeliefSource("Source A"),
+        dayfirst=True,
+        **(
+            {"usecols": ["event_start", "belief_time", "event_value"]}
+            if with_belief_time
+            else {
+                "usecols": ["event_start", "event_value"],
+                "belief_horizon": timedelta(0),
+            }
+        ),
+    )
+    assert list(df.event_starts.tz_convert("UTC")) == [
+        pd.Timestamp("2024-10-27T00:00", tz="UTC"),
+        pd.Timestamp("2024-10-27T01:00", tz="UTC"),
+        pd.Timestamp("2024-11-03T01:00", tz="UTC"),
+    ]
+    assert list(df["event_value"]) == [1, 2, 3]
+    if with_belief_time:
+        assert list(df.belief_times.tz_convert("UTC")) == [
+            pd.Timestamp("2024-10-26T10:00", tz="UTC"),
+            pd.Timestamp("2024-10-26T10:00", tz="UTC"),
+            pd.Timestamp("2024-11-02T11:00", tz="UTC"),
+        ]
+
+
 @pytest.mark.parametrize("aware_first", [True, False])
 def test_convert_to_timezone_refuses_aware_with_naive(aware_first):
     """Test that naive datetimes among timezone aware ones are refused, rather than silently taken to be in UTC.

@@ -956,37 +956,28 @@ def interpret_special_read_cases(
         df.columns = ["event_start", "event_value"]
         if split is not None:
             df["event_start"] = df["event_start"].str.split(split, expand=True)[0]
-        if dayfirst:
-            df["event_start"] = pd.to_datetime(
-                df["event_start"], dayfirst=dayfirst
-            ).dt.to_pydatetime()
-
         df["event_start"] = convert_to_timezone(
             df["event_start"],
             timezone_to_convert_to=sensor.timezone,
             timezone_to_localize_to=timezone,
+            dayfirst=bool(dayfirst),
         )
     elif len(df.columns) == 3:
         # datetimes in 1st and 2nd column, and value in 3rd column
         df.columns = ["event_start", "belief_time", "event_value"]
         if split is not None:
             df["event_start"] = df["event_start"].str.split(split, expand=True)[0]
-        if dayfirst:
-            df["event_start"] = pd.to_datetime(
-                df["event_start"], dayfirst=dayfirst
-            ).dt.to_pydatetime()
-            df["belief_time"] = pd.to_datetime(
-                df["belief_time"], dayfirst=dayfirst
-            ).dt.to_pydatetime()
         df["event_start"] = convert_to_timezone(
             df["event_start"],
             timezone_to_convert_to=sensor.timezone,
             timezone_to_localize_to=timezone,
+            dayfirst=bool(dayfirst),
         )
         df["belief_time"] = convert_to_timezone(
             df["belief_time"],
             timezone_to_convert_to=sensor.timezone,
             timezone_to_localize_to=timezone,
+            dayfirst=bool(dayfirst),
         )
     return df
 
@@ -1033,7 +1024,10 @@ def resample_events(
 
 
 def convert_to_timezone(
-    s: pd.Series, timezone_to_convert_to: str, timezone_to_localize_to: str | None
+    s: pd.Series,
+    timezone_to_convert_to: str,
+    timezone_to_localize_to: str | None,
+    dayfirst: bool = False,
 ) -> pd.Series:
     """Convert the timezone of the series to the given timezone.
 
@@ -1042,6 +1036,7 @@ def convert_to_timezone(
     :param s:                           series with datetime representations
     :param timezone_to_convert_to:      timezone to which all datetimes are converted
     :param timezone_to_localize_to:     optional timezone for localizing timezone naive datetimes
+    :param dayfirst:                    if True, read texts such as "10/11/2024" as 10 November rather than 11 October
     :raises:                            TypeError in case naive datetimes are passed without a timezone to localize to
     :raises:                            ValueError in case naive datetimes are mixed with timezone aware datetimes
     """
@@ -1051,13 +1046,13 @@ def convert_to_timezone(
     )
     # Convert to datetime (works for timezone naive datetimes, and timezone aware datetime with a shared offset)
     try:
-        s = pd.to_datetime(s)
+        s = pd.to_datetime(s, dayfirst=dayfirst)
     except ValueError:
         # Since pandas 3, datetimes with a mixed offset (e.g. across a DST transition) raise instead of becoming objects
-        s = pd.to_datetime(s, utc=True)
+        s = pd.to_datetime(s, utc=True, dayfirst=dayfirst)
     if s.dtype == "object":
         # Reattempt conversion for timezone aware datetimes with a mixed offset (pandas<3)
-        s = pd.to_datetime(s, utc=True)
+        s = pd.to_datetime(s, utc=True, dayfirst=dayfirst)
     if s.dt.tz is not None and has_naive_datetimes:
         # Pandas silently took the naive datetimes to be in UTC (with utc=True, and pandas 1 without it, too)
         raise ValueError("Cannot mix timezone aware with timezone naive datetimes.")
