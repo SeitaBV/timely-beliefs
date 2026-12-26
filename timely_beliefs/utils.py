@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import operator
 import re
 import warnings
 from datetime import datetime, timedelta, timezone
@@ -10,7 +11,7 @@ import pandas as pd
 import pytz
 from pandas.tseries.frequencies import to_offset
 
-from timely_beliefs.nominal_duration import ISO_DURATION, NominalDuration
+from timely_beliefs.nominal_duration import NominalDuration, parse_iso_duration
 
 
 def parse_timedelta_like(
@@ -57,19 +58,25 @@ def parse_timedelta_like(
 
 
 def parse_resolution(
-    resolution: timedelta | str | pd.Timedelta | None,
+    resolution: timedelta | NominalDuration | str | pd.Timedelta | None,
     variable_name: str = "event_resolution",
-) -> timedelta | None:
-    """Parse an event resolution like parse_timedelta_like does, but keep the calendar units of an ISO 8601 duration such as P1M or P1D."""
-    if isinstance(resolution, str) and ISO_DURATION.fullmatch(resolution):
+) -> timedelta | NominalDuration | None:
+    """Parse an event resolution, which is either an absolute duration (a timedelta) or has calendar units (a NominalDuration).
+
+    ISO 8601 durations with calendar units (such as P1M or P1D) and pandas offsets of days (such as 1D) have calendar units.
+    Anything else is parsed like parse_timedelta_like does, so timedelta(days=1) is 24 hours, just like PT24H.
+    """
+    if isinstance(resolution, NominalDuration):
+        return resolution
+    if isinstance(resolution, pd.offsets.Day):
+        return NominalDuration(days=resolution.n)
+    if isinstance(resolution, str):
+        if match := re.fullmatch(r"(\d*)D", resolution):
+            return NominalDuration(days=int(match[1] or 1))
         try:
-            nominal = NominalDuration.from_isoformat(resolution)
+            return parse_iso_duration(resolution)
         except ValueError:
-            return parse_timedelta_like(resolution, variable_name)
-        if nominal.time and not nominal.nominal_months:
-            # As in from_postgres, days next to a time of day are fixed time
-            return NominalDuration(time=timedelta(0) + nominal)
-        return nominal
+            pass
     return parse_timedelta_like(resolution, variable_name)
 
 
@@ -180,35 +187,47 @@ def enforce_tz(
 
 
 def resolution_to_offset(
-    resolution: timedelta | pd.Timedelta,
-) -> timedelta | pd.Timedelta | pd.DateOffset:
-    """Turn a resolution into the offset that pandas steps by when building date ranges, counting whole days as calendar days.
+    resolution: timedelta | NominalDuration,
+) -> timedelta | pd.DateOffset:
+    """Turn a resolution into the offset that pandas steps by when building date ranges.
 
-    Pandas 3 reads a timedelta of a whole number of days as a fixed number of 24 hours,
-    so days would no longer start at midnight after a DST transition.
-    Pandas 2 read such a timedelta as calendar days, and so does a Day offset in either version.
-    A NominalDuration knows its calendar units, so it tells a calendar day from 24 hours, and a calendar month from 30 days.
-    For any other timedelta, every whole number of days counts as calendar days.
+    Pandas 2 reads a timedelta of a whole number of days as calendar days, so we turn it into hours.
     For resampling and grouping, use resolution_to_bins instead.
     """
     if isinstance(resolution, NominalDuration):
         return resolution.to_offset()
     td = pd.Timedelta(resolution)
-    if td.days > 0 and td == pd.Timedelta(days=td.days):
-        return pd.offsets.Day(td.days)
+    if td and td == pd.Timedelta(days=td.days):
+        return pd.offsets.Hour(24 * td.days)
     return resolution
 
 
+def offset_to_resolution(offset: pd.DateOffset) -> timedelta | NominalDuration:
+    """Turn a frequency, as inferred by pandas, into the resolution of events that follow each other up."""
+    for cls, months in (
+        (pd.offsets.MonthBegin, 1),
+        (pd.offsets.QuarterBegin, 3),
+        (pd.offsets.YearBegin, 12),
+    ):
+        if isinstance(offset, cls):
+            return NominalDuration(months=months * offset.n)
+    if isinstance(offset, pd.offsets.Day):
+        return NominalDuration(days=offset.n)
+    return pd.Timedelta(offset).to_pytimedelta()
+
+
 def resolution_to_bins(
-    resolution: timedelta | pd.Timedelta,
-) -> timedelta | pd.Timedelta | pd.DateOffset:
+    resolution: timedelta | NominalDuration,
+) -> timedelta | pd.DateOffset:
     """Turn a resolution into the offset that pandas resamples or groups by, given that it cannot do so by a DateOffset of months.
 
     Calendar months, quarters and years become bins that start on the first day of the calendar month, quarter or year,
     regardless of when the data starts.
     Pandas has no such bins for other numbers of months: it would start counting from the first month in the data.
     """
-    if isinstance(resolution, NominalDuration) and resolution.nominal_months:
+    if isinstance(resolution, NominalDuration) and (
+        resolution.months or resolution.time
+    ):
         months, days, time = resolution.parts
         if not days and not time:
             if months == 1:
@@ -218,60 +237,119 @@ def resolution_to_bins(
             if months % 12 == 0:
                 return pd.offsets.YearBegin(months // 12)
         raise NotImplementedError(
-            f"Cannot resample to {resolution.isoformat()}. For calendar months, only P1M, P3M and whole years are supported."
+            f"Cannot resample to {resolution}. For calendar units, only whole days, P1M, P3M and whole years are supported."
         )
     return resolution_to_offset(resolution)
 
 
-def is_same_resolution(a: timedelta, b: timedelta) -> bool:
-    """Whether two resolutions have the same calendar units, too.
+def add_resolution(start, resolution: timedelta | NominalDuration, timezone=None):
+    """Get the end of the event(s) with the given start(s).
 
-    A regular timedelta does not say which units it means, so it is the same as any resolution of equal length in days and hours.
+    :param start:       timezone-aware datetime, DatetimeIndex or Series
+    :param resolution:  an absolute duration is added in absolute time, and calendar units by stepping through the calendar
+    :param timezone:    the timezone of that calendar (defaults to that of start)
+    :returns:           the end(s) in the timezone of start
     """
-    if a != b:
+    return _shift_by_resolution(start, resolution, timezone, operator.add)
+
+
+def subtract_resolution(end, resolution: timedelta | NominalDuration, timezone=None):
+    """Get the start of the event(s) with the given end(s). See add_resolution."""
+    return _shift_by_resolution(end, resolution, timezone, operator.sub)
+
+
+def _shift_by_resolution(dt, resolution, timezone, shift):
+    if not isinstance(resolution, NominalDuration):
+        if isinstance(dt, datetime):
+            return shift_datetime(dt, shift(timedelta(0), resolution))
+        return shift(dt, resolution)
+    if isinstance(dt, pd.Series):
+        return pd.Series(
+            _shift_by_resolution(pd.DatetimeIndex(dt), resolution, timezone, shift),
+            index=dt.index,
+            name=dt.name,
+        )
+    if isinstance(dt, datetime):
+        shifted = _shift_by_resolution(
+            pd.DatetimeIndex([dt]), resolution, timezone, shift
+        )[0]
+        return shifted if isinstance(dt, pd.Timestamp) else shifted.to_pydatetime()
+    local = dt if timezone is None else dt.tz_convert(timezone)
+    return shift(local, resolution).tz_convert(dt.tz)
+
+
+def fits_in(part: timedelta | NominalDuration, whole: NominalDuration) -> bool:
+    """Whether a calendar period consists of a whole number of events with the given resolution, if these start with the period.
+
+    A resolution of less than a day fits if it fits in 24 hours, regardless of clock changes.
+    """
+    months, days, time = whole.parts
+    if time:
         return False
-    if not isinstance(a, NominalDuration) or not isinstance(b, NominalDuration):
-        a_months, b_months = (getattr(td, "nominal_months", 0) for td in (a, b))
-        return a_months == b_months
-    return a.parts == b.parts
-
-
-def isoformat_resolution(resolution: timedelta) -> str:
-    return NominalDuration.from_timedelta(resolution).isoformat()
-
-
-def fits_in_calendar_months(resolution: timedelta, output: NominalDuration) -> bool:
-    """Whether events of the given resolution can be told to fall within one output event, given that the latter lasts a number of months."""
-    months, days, time = NominalDuration.from_timedelta(resolution).parts
+    if not isinstance(part, NominalDuration):
+        return timedelta(0) < part < timedelta(days=1) and not timedelta(days=1) % part
+    if part.time or (part.months and part.days):
+        return False
+    if part.months:
+        return not days and months % part.months == 0
     if months:
-        return not days and not time and output.nominal_months % months == 0
-    if days:
-        return days == 1 and not time
-    return time > timedelta(0) and timedelta(days=1) % time == timedelta(0)
+        return part.days == 1
+    return days % part.days == 0
+
+
+def split_events(
+    event_starts: pd.DatetimeIndex,
+    from_resolution: NominalDuration,
+    to_resolution: timedelta | NominalDuration,
+    timezone=None,
+) -> tuple[np.ndarray, pd.DatetimeIndex, np.ndarray]:
+    """Split events with calendar units into shorter events, starting over at the start of each event.
+
+    :returns: for each shorter event, the position of the event it comes from, its start, and its share of the duration of that event
+    """
+    event_ends = add_resolution(event_starts, from_resolution, timezone)
+    positions = np.arange(len(event_starts))
+    if isinstance(to_resolution, NominalDuration):
+        # Step from the start each time, so that months keep starting on the same day
+        steps, all_positions, all_starts = 0, [], []
+        starts = event_starts
+        while len(positions):
+            all_positions.append(positions)
+            all_starts.append(starts)
+            steps += 1
+            starts = add_resolution(event_starts, steps * to_resolution, timezone)
+            positions = np.flatnonzero(starts < event_ends)
+            starts = starts[positions]
+        positions = np.concatenate(all_positions)
+        starts = all_starts[0].append(all_starts[1:])
+        order = np.argsort(positions, kind="stable")
+        positions, starts = positions[order], starts[order]
+        return positions, starts, 1 / np.bincount(positions)[positions]
+    step = pd.Timedelta(to_resolution)
+    lengths = event_ends - event_starts
+    counts = np.ceil(np.asarray(lengths / step, dtype=float)).astype(int)
+    positions = np.repeat(positions, counts)
+    steps = np.arange(len(positions)) - np.repeat(np.cumsum(counts) - counts, counts)
+    starts = event_starts[positions] + pd.TimedeltaIndex(steps * step)
+    # A clock change can leave less time for the last one
+    durations = np.minimum(
+        np.asarray((event_ends[positions] - starts) / step, dtype=float), 1
+    )
+    shares = durations / np.asarray(lengths[positions] / step, dtype=float)
+    return positions, starts, shares
 
 
 def get_mean_weights(
-    event_starts: pd.DatetimeIndex, resolution: timedelta
+    event_starts: pd.DatetimeIndex, resolution: timedelta | NominalDuration | None
 ) -> np.ndarray | None:
     """Get the number of days in each event if it lasts a number of calendar months, to weigh the events by when taking their mean.
 
     Returns None for any other resolution, for which each event weighs the same.
     """
-    months = getattr(resolution, "nominal_months", 0)
-    if not months:
+    if not isinstance(resolution, NominalDuration) or not resolution.months:
         return None
     local_starts = pd.DatetimeIndex(event_starts).tz_localize(None)
-    return np.asarray(
-        (local_starts + pd.DateOffset(months=months) - local_starts).days, dtype=float
-    )
-
-
-def add_resolution(
-    event_starts: pd.DatetimeIndex, resolution: timedelta
-) -> pd.DatetimeIndex:
-    """Get the end of each event, stepping through the calendar for calendar units."""
-    months, days, time = NominalDuration.from_timedelta(resolution).parts
-    return event_starts + pd.DateOffset(months=months, days=days) + time
+    return np.asarray(resolution.anchor(local_starts).days, dtype=float)
 
 
 def infer_frequency(index: pd.DatetimeIndex) -> pd.DateOffset | None:

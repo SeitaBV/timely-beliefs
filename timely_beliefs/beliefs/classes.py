@@ -56,6 +56,7 @@ from timely_beliefs.beliefs import utils as belief_utils
 from timely_beliefs.beliefs.materialized_views import get_most_recent_beliefs_mview
 from timely_beliefs.beliefs.utils import is_pandas_structure, is_tb_structure, meta_repr
 from timely_beliefs.db_base import Base
+from timely_beliefs.nominal_duration import NominalDuration, calendar_end
 from timely_beliefs.sensors import utils as sensor_utils
 from timely_beliefs.sensors.classes import DBSensor, Sensor, SensorDBMixin
 from timely_beliefs.sensors.func_store.knowledge_horizons import ex_ante, ex_post
@@ -215,7 +216,9 @@ class TimedBelief(object):
 
     @hybrid_property
     def event_end(self) -> datetime:
-        return tb_utils.shift_datetime(self.event_start, self.sensor.event_resolution)
+        return tb_utils.add_resolution(
+            self.event_start, self.sensor.event_resolution, self.sensor.timezone
+        )
 
     @hybrid_property
     def knowledge_time(self) -> datetime:
@@ -661,6 +664,8 @@ class TimedBeliefDBMixin(TimedBelief):
                 group.append(
                     sensor.knowledge_horizon_fnc in (ex_ante.__name__, ex_post.__name__)
                 )
+            if group and isinstance(sensor.event_resolution, NominalDuration):
+                group.append(sensor.timezone)  # whose calendar decides on event ends
             return tuple(group)
 
         groups: dict = {}
@@ -810,6 +815,20 @@ class TimedBeliefDBMixin(TimedBelief):
             get_bounds=True,
         )
 
+        # Events with calendar units differ in duration, so we first filter by bounds on their event end (so Postgres can use its indexes),
+        # and then have Postgres step through the calendar to filter by their actual event end
+        is_nominal = isinstance(sensor.event_resolution, NominalDuration)
+        min_resolution, max_resolution = (
+            sensor.event_resolution.bounds()
+            if is_nominal
+            else (sensor.event_resolution, sensor.event_resolution)
+        )
+
+        def get_event_end(event_start_col):
+            return calendar_end(
+                event_start_col, sensor.event_resolution, sensor.timezone
+            )
+
         def apply_event_timing_filters(q, event_start_col=None):
             """Apply filters that concern the event time.
 
@@ -830,9 +849,9 @@ class TimedBeliefDBMixin(TimedBelief):
                     q = q.filter(event_start_col >= event_ends_after)
                 else:
                     # exclusive
-                    q = q.filter(
-                        event_start_col > event_ends_after - sensor.event_resolution
-                    )
+                    q = q.filter(event_start_col > event_ends_after - max_resolution)
+                    if is_nominal:
+                        q = q.filter(get_event_end(event_start_col) > event_ends_after)
             if not pd.isnull(event_starts_before):
                 if sensor.event_resolution == timedelta(0):
                     # inclusive
@@ -841,9 +860,9 @@ class TimedBeliefDBMixin(TimedBelief):
                     # exclusive
                     q = q.filter(event_start_col < event_starts_before)
             if not pd.isnull(event_ends_before):
-                q = q.filter(
-                    event_start_col <= event_ends_before - sensor.event_resolution
-                )
+                q = q.filter(event_start_col <= event_ends_before - min_resolution)
+                if is_nominal:
+                    q = q.filter(get_event_end(event_start_col) <= event_ends_before)
 
             return q
 
@@ -872,6 +891,24 @@ class TimedBeliefDBMixin(TimedBelief):
                     cls.event_start - cls.belief_horizon
                     <= beliefs_before + knowledge_horizon_max
                 )
+            if is_nominal and sensor.knowledge_horizon_fnc == ex_post.__name__:
+                # Apply exact belief time filter
+                ex_post_horizon = sensor_utils.eval_verified_knowledge_horizon_fnc(
+                    sensor.knowledge_horizon_fnc,
+                    sensor.knowledge_horizon_par,
+                    event_resolution=timedelta(0),
+                )
+                event_end = get_event_end(cls.event_start)
+                if not pd.isnull(beliefs_after):
+                    q = q.filter(
+                        event_end - cls.belief_horizon
+                        >= beliefs_after + ex_post_horizon
+                    )
+                if not pd.isnull(beliefs_before):
+                    q = q.filter(
+                        event_end - cls.belief_horizon
+                        <= beliefs_before + ex_post_horizon
+                    )
 
             # Apply belief horizon filter
             if not pd.isnull(horizons_at_least):
@@ -1895,14 +1932,27 @@ class BeliefsDataFrame(pd.DataFrame):
         if "event_start" in self.index.names:
             return pd.DatetimeIndex(self.index.get_level_values("event_start"))
         else:
-            return pd.DatetimeIndex(self.event_ends - self.event_resolution)
+            return pd.DatetimeIndex(
+                tb_utils.subtract_resolution(
+                    self.event_ends, self.event_resolution, self._calendar_timezone
+                )
+            )
 
     @property
     def event_ends(self) -> pd.DatetimeIndex:
         if "event_end" in self.index.names:
             return pd.DatetimeIndex(self.index.get_level_values("event_end"))
         else:
-            return pd.DatetimeIndex(self.event_starts + self.event_resolution)
+            return pd.DatetimeIndex(
+                tb_utils.add_resolution(
+                    self.event_starts, self.event_resolution, self._calendar_timezone
+                )
+            )
+
+    @property
+    def _calendar_timezone(self) -> str | None:
+        """The timezone of the calendar that a resolution with calendar units refers to. If None, use the timezone of the event starts."""
+        return getattr(self.sensor, "timezone", None)
 
     @property
     def sources(self) -> pd.Index:
@@ -1913,7 +1963,9 @@ class BeliefsDataFrame(pd.DataFrame):
     @property
     def event_time_window(self) -> tuple[datetime, datetime]:
         start, end = self.index.get_level_values("event_start")[[0, -1]]
-        end = end + self.event_resolution
+        end = tb_utils.add_resolution(
+            end, self.event_resolution, self._calendar_timezone
+        )
         return start, end
 
     @hybrid_method
@@ -2242,12 +2294,11 @@ class BeliefsDataFrame(pd.DataFrame):
                                 take the 'max', 'min' or 'first' value at event boundaries.
         """
         event_resolution = tb_utils.parse_resolution(event_resolution)
-        if tb_utils.is_same_resolution(event_resolution, self.event_resolution):
+        if event_resolution == self.event_resolution:
             return self
         df = self.copy()  # avoid inplace operation
 
-        belief_utils.check_calendar_units(df, event_resolution)
-        if df.empty or event_resolution == self.event_resolution:
+        if df.empty:
             df.event_resolution = event_resolution
             return df
 
@@ -2259,6 +2310,13 @@ class BeliefsDataFrame(pd.DataFrame):
             if method != "mean":
                 raise NotImplementedError("Please file a GitHub ticket.")
             return belief_utils.resample_instantaneous_events(df, event_resolution)
+
+        # Take care of calendar units, whose duration depends on the events at hand
+        from_resolution = belief_utils.match_calendar_units(df, event_resolution)
+        df.event_resolution = from_resolution
+        if from_resolution == event_resolution:
+            return df
+        downsampling = event_resolution > from_resolution
 
         belief_timing_col = (
             "belief_time" if "belief_time" in df.index.names else "belief_horizon"
@@ -2272,12 +2330,12 @@ class BeliefsDataFrame(pd.DataFrame):
             df.lineage.number_of_beliefs == df.lineage.number_of_events
             and (
                 keep_only_most_recent_belief
-                or event_resolution < self.event_resolution
+                or not downsampling
                 or df.lineage.number_of_belief_times == 1
             )
             and df.lineage.number_of_sources == 1
         ):
-            if event_resolution > self.event_resolution:
+            if downsampling:
                 # downsample
                 column_functions = {
                     "event_value": method,
@@ -2317,7 +2375,7 @@ class BeliefsDataFrame(pd.DataFrame):
             df = belief_utils.resample_event_start(
                 df,
                 output_resolution=event_resolution,
-                input_resolution=self.event_resolution,
+                input_resolution=from_resolution,
                 distribution=distribution,
                 keep_only_most_recent_belief=keep_only_most_recent_belief,
             ).sort_index()
@@ -2378,7 +2436,9 @@ class BeliefsDataFrame(pd.DataFrame):
             event_start = tb_utils.parse_datetime_like(event_start, "event_start")
             event_time_window = (
                 event_start,
-                tb_utils.shift_datetime(event_start, self.event_resolution),
+                tb_utils.add_resolution(
+                    event_start, self.event_resolution, self._calendar_timezone
+                ),
             )
 
         # Check assumptions
@@ -2974,7 +3034,9 @@ def downsample_beliefs_data_frame(
         )
     df = df.reset_index(level=levels_to_reset)
     # Calendar months start with the calendar, for which pandas takes no origin
-    to_months = getattr(event_resolution, "nominal_months", 0)
+    to_months = (
+        isinstance(event_resolution, NominalDuration) and event_resolution.months
+    )
     origin = {} if to_months else {"origin": "start"}
 
     def aggregate(column: pd.DataFrame, att: str) -> pd.DataFrame:

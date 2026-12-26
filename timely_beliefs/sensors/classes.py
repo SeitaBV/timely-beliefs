@@ -8,13 +8,13 @@ from sqlalchemy import JSON, Column, Integer, String
 from sqlalchemy.ext.hybrid import hybrid_method
 
 from timely_beliefs.db_base import Base
-from timely_beliefs.nominal_duration import NominalInterval
+from timely_beliefs.nominal_duration import NominalDuration, NominalInterval
 from timely_beliefs.sensors.func_store import knowledge_horizons
 from timely_beliefs.sensors.utils import (
     eval_verified_knowledge_horizon_fnc,
     jsonify_time_dict,
 )
-from timely_beliefs.utils import enforce_tz, shift_datetime, to_utc
+from timely_beliefs.utils import enforce_tz, parse_resolution, shift_datetime, to_utc
 
 
 class Sensor(object):
@@ -27,7 +27,7 @@ class Sensor(object):
     name: str
     unit: str
     timezone: str
-    event_resolution: timedelta
+    event_resolution: timedelta | NominalDuration
     knowledge_horizon_fnc: str
     knowledge_horizon_par: dict
 
@@ -48,7 +48,7 @@ class Sensor(object):
         self.timezone = timezone
         if event_resolution is None:
             event_resolution = timedelta(hours=0)
-        self.event_resolution = event_resolution
+        self.event_resolution = parse_resolution(event_resolution)
         if knowledge_horizon is None:
             # Set an appropriate knowledge horizon for physical sensors, representing ex-post knowledge time.
             self.knowledge_horizon_fnc = knowledge_horizons.ex_post.__name__
@@ -81,6 +81,15 @@ class Sensor(object):
             event_start = to_utc(event_start)
         if event_resolution is None:
             event_resolution = self.event_resolution
+        if isinstance(event_resolution, NominalDuration):
+            # Get the absolute duration of each event, given the calendar in the sensor's timezone
+            event_resolution = event_resolution.anchor(
+                (
+                    pd.Timestamp(event_start)
+                    if isinstance(event_start, datetime)
+                    else event_start
+                ).tz_convert(self.timezone)
+            )
         return eval_verified_knowledge_horizon_fnc(
             self.knowledge_horizon_fnc,
             self.knowledge_horizon_par,

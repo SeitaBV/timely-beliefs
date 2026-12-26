@@ -16,6 +16,7 @@ from timely_beliefs.beliefs.probabilistic_utils import (
     get_nth_percentile_belief,
     interpret_complete_cdf,
 )
+from timely_beliefs.utils import add_resolution
 from timely_beliefs.visualization import graphs, selectors
 
 
@@ -254,6 +255,7 @@ def prepare_df_for_plotting(
     - a string representing the time unit for the horizons
     """
     event_resolution = df.event_resolution
+    sensor_timezone = getattr(df.sensor, "timezone", None)
     df = df.convert_index_from_belief_horizon_to_time()
     if show_accuracy is True:
         reference_df = df.groupby(level="event_start", group_keys=True).apply(
@@ -305,7 +307,9 @@ def prepare_df_for_plotting(
         df["belief_horizon"]
     )
 
-    df["event_end"] = df["event_start"] + event_resolution
+    df["event_end"] = add_resolution(
+        df["event_start"], event_resolution, sensor_timezone
+    )
     df["source"] = df["source"].apply(lambda x: x.name)
 
     return df, belief_horizon_unit

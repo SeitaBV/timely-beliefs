@@ -22,6 +22,7 @@ from timely_beliefs.beliefs.probabilistic_utils import (
     get_median_belief,
     probabilistic_nan_mean,
 )
+from timely_beliefs.nominal_duration import NominalDuration, format_iso_duration
 from timely_beliefs.sources import utils as source_utils
 
 TimedeltaLike = Union[timedelta, str, pd.Timedelta]
@@ -99,6 +100,20 @@ def upsample_event_start(
     # so we just return the data as-is (with the understanding that timedelta(0) represents instantaneous events)
     if output_resolution == timedelta(0):
         return df.copy()
+
+    if isinstance(input_resolution, NominalDuration):
+        # Repeat each row as often as needed to cover its event
+        positions, starts, _ = tb_utils.split_events(
+            pd.DatetimeIndex(df.index.get_level_values("event_start")),
+            input_resolution,
+            output_resolution,
+            getattr(getattr(df, "sensor", None), "timezone", None),
+        )
+        index = df.index[positions].to_frame()
+        index["event_start"] = starts
+        df = df.iloc[positions]
+        df.index = pd.MultiIndex.from_frame(index)
+        return df if fill_method is None else df.ffill()
 
     # Compute upsampling factor
     factor = int(input_resolution / output_resolution)
@@ -358,10 +373,11 @@ def join_beliefs(
 
     if output_resolution > input_resolution:
         # Create new BeliefsDataFrame with downsampled event_start
-        to_months = bool(getattr(output_resolution, "nominal_months", 0))
+        to_nominal = isinstance(output_resolution, NominalDuration)
+        to_months = to_nominal and output_resolution.months
         if input_resolution == timedelta(0) or not (
-            tb_utils.fits_in_calendar_months(input_resolution, output_resolution)
-            if to_months
+            tb_utils.fits_in(input_resolution, output_resolution)
+            if to_nominal
             else output_resolution % input_resolution == timedelta(0)
         ):
             raise NotImplementedError(
@@ -400,7 +416,11 @@ def join_beliefs(
             # Special case: upsampling to instantaneous events
             # Expand each event into multiple instantaneous moments
             df = upsample_event_start(df, output_resolution, input_resolution)
-        elif input_resolution % output_resolution != timedelta():
+        elif not (
+            tb_utils.fits_in(output_resolution, input_resolution)
+            if isinstance(input_resolution, NominalDuration)
+            else input_resolution % output_resolution == timedelta(0)
+        ):
             raise NotImplementedError(
                 "Cannot upsample from resolution %s to %s."
                 % (input_resolution, output_resolution)
@@ -410,33 +430,64 @@ def join_beliefs(
     return df
 
 
-def check_calendar_units(df: "classes.BeliefsDataFrame", event_resolution: timedelta):
-    """Raise a NotImplementedError if the events cannot be resampled because of the calendar units of either resolution."""
-    if df.empty or df.event_resolution == timedelta(0):
-        return
-    from_to = "from %s to %s" % (
-        tb_utils.isoformat_resolution(df.event_resolution),
-        tb_utils.isoformat_resolution(event_resolution),
-    )
-    if event_resolution == df.event_resolution:
-        # Equal as a timedelta, but possibly with other calendar units, such as P1D and PT24H
-        if not tb_utils.add_resolution(df.event_starts, event_resolution).equals(
-            tb_utils.add_resolution(df.event_starts, df.event_resolution)
-        ):
-            raise NotImplementedError(
-                f"Cannot resample {from_to}, because these events end at other times."
-            )
-    elif event_resolution > df.event_resolution and getattr(
-        event_resolution, "nominal_months", 0
+def match_calendar_units(
+    df: "classes.BeliefsDataFrame", event_resolution: timedelta | NominalDuration
+) -> timedelta | NominalDuration:
+    """Get the resolution to resample the events from, in the units of the given resolution to resample them to.
+
+    For example, P1D becomes PT24H (or the other way around) if there is no clock change during any of the events.
+    Raises a NotImplementedError if the events cannot be resampled because of the calendar units of either resolution.
+    """
+    from_resolution = df.event_resolution
+    if event_resolution == timedelta(0) or not any(
+        isinstance(resolution, NominalDuration)
+        for resolution in (from_resolution, event_resolution)
     ):
-        if not tb_utils.fits_in_calendar_months(df.event_resolution, event_resolution):
-            raise NotImplementedError(
-                f"Cannot downsample {from_to}, because these events do not fit in calendar months."
+        return from_resolution
+
+    def ends(resolution: timedelta | NominalDuration) -> pd.DatetimeIndex:
+        return tb_utils.add_resolution(
+            df.event_starts, resolution, df._calendar_timezone
+        )
+
+    # Units that make no difference for these events
+    alternatives = [event_resolution]
+    if isinstance(from_resolution, NominalDuration):
+        if from_resolution.days and not from_resolution.months:
+            alternatives.append(
+                timedelta(days=from_resolution.days) + from_resolution.time
             )
-        if "event_start" not in df.index.names:
+    elif from_resolution and not from_resolution % timedelta(days=1):
+        alternatives.append(NominalDuration(days=from_resolution.days))
+    for resolution in alternatives:
+        if isinstance(resolution, NominalDuration) == isinstance(
+            event_resolution, NominalDuration
+        ) and ends(from_resolution).equals(ends(resolution)):
+            from_resolution = resolution
+            break
+
+    from_to = f"from {format_iso_duration(df.event_resolution)} to {format_iso_duration(event_resolution)}"
+    if (
+        from_resolution == event_resolution
+        or not isinstance(from_resolution, NominalDuration)
+        and not isinstance(event_resolution, NominalDuration)
+    ):
+        return from_resolution
+    if isinstance(event_resolution, NominalDuration) and tb_utils.fits_in(
+        from_resolution, event_resolution
+    ):
+        if event_resolution.months and "event_start" not in df.index.names:
             raise NotImplementedError(
                 f"Cannot downsample {from_to} by event_end. Please convert the index to event_start first."
             )
+        return from_resolution
+    if isinstance(from_resolution, NominalDuration) and tb_utils.fits_in(
+        event_resolution, from_resolution
+    ):
+        return from_resolution
+    raise NotImplementedError(
+        f"Cannot resample {from_to}, because neither is made up of a whole number of the other."
+    )
 
 
 def resample_event_start(
@@ -448,7 +499,7 @@ def resample_event_start(
 ) -> "classes.BeliefsDataFrame":
     """For a unique source. Also assumes belief_time is one of the index levels."""
 
-    if tb_utils.is_same_resolution(input_resolution, output_resolution):
+    if input_resolution == output_resolution:
         return df
 
     # Determine unique set of belief times, sorted from past to present
@@ -840,10 +891,13 @@ def read_csv(  # noqa C901
         df = df.dropna()
 
     if event_ends_after:
+        event_ends = tb_utils.add_resolution(
+            df["event_start"], sensor.event_resolution, sensor.timezone
+        )
         if sensor.event_resolution == timedelta(0):
-            df = df[df["event_start"] + sensor.event_resolution >= event_ends_after]
+            df = df[event_ends >= event_ends_after]
         else:
-            df = df[df["event_start"] + sensor.event_resolution > event_ends_after]
+            df = df[event_ends > event_ends_after]
     if event_starts_before:
         if sensor.event_resolution == timedelta(0):
             df = df[df["event_start"] <= event_starts_before]
@@ -871,12 +925,21 @@ def read_csv(  # noqa C901
     if cumulative_probability is not None:
         df["cumulative_probability"] = cumulative_probability
 
+    rounding_unit = sensor.event_resolution
+    if isinstance(rounding_unit, NominalDuration) and (
+        ceil_event_start or floor_event_start or round_event_start
+    ):
+        if rounding_unit != NominalDuration(days=1):
+            raise NotImplementedError(
+                f"Cannot round event starts to {rounding_unit}. For calendar units, only P1D is supported."
+            )
+        rounding_unit = "D"
     if ceil_event_start:
-        df["event_start"] = df["event_start"].dt.ceil(sensor.event_resolution)
+        df["event_start"] = df["event_start"].dt.ceil(rounding_unit)
     elif floor_event_start:
-        df["event_start"] = df["event_start"].dt.floor(sensor.event_resolution)
+        df["event_start"] = df["event_start"].dt.floor(rounding_unit)
     elif round_event_start:
-        df["event_start"] = df["event_start"].dt.round(sensor.event_resolution)
+        df["event_start"] = df["event_start"].dt.round(rounding_unit)
 
     # Drop exact duplicate rows (same event_start, value, ...)
     df = df.drop_duplicates()
@@ -1044,9 +1107,10 @@ def resample_events(
         raise NotImplementedError(
             "Resampling is not supported for data without a discernible frequency."
         )
-    if df.index.freq > sensor.event_resolution:
+    frequency = tb_utils.offset_to_resolution(df.index.freq)
+    if frequency > sensor.event_resolution:
         # Upsample by forward filling
-        df.event_resolution = df.index.freq
+        df.event_resolution = frequency
         df = upsample_beliefs_data_frame(
             df, sensor.event_resolution, keep_nan_values=keep_nan_values
         )
@@ -1250,9 +1314,16 @@ def resample_instantaneous_events(
     levels_to_reset = [lvl for lvl in index_levels if lvl != "event_start"]
     df = df.reset_index(level=levels_to_reset)
 
+    if isinstance(resolution, NominalDuration):
+        # Pandas steps through the calendar by itself
+        resampled_df_offsets = [
+            getattr(df.resample(tb_utils.resolution_to_bins(resolution)), method)()
+        ]
+        unique_offsets = []
+    else:
+        resampled_df_offsets = []
+        unique_offsets = df.index.map(lambda x: x.utcoffset()).unique()
     # Resample the data in each unique fixed timezone offset that belongs to the given IANA timezone, then recombine
-    unique_offsets = df.index.map(lambda x: x.utcoffset()).unique()
-    resampled_df_offsets = []
     for offset in unique_offsets:
         df_offset = df.copy()
         # Convert all the data to given timezone offset
@@ -1323,7 +1394,11 @@ def convert_to_instantaneous(
     :param boundary_policy: 'min', 'max' or 'first'
     """
     df2 = df.copy()
-    df2.index = df2.index + df.event_resolution
+    df2.index = tb_utils.add_resolution(
+        df2.index,
+        df.event_resolution,
+        getattr(getattr(df, "sensor", None), "timezone", None),
+    )
     df = df.set_index(["belief_time", "source", "cumulative_probability"], append=True)
     df2 = df2.set_index(
         ["belief_time", "source", "cumulative_probability"], append=True
@@ -1337,6 +1412,40 @@ def convert_to_instantaneous(
         level=["belief_time", "source", "cumulative_probability"]
     )
     df.event_resolution = timedelta(0)
+    return df
+
+
+def upsample_calendar_events(
+    df: "classes.BeliefsDataFrame" | pd.DataFrame,
+    event_resolution: timedelta | NominalDuration,
+    keep_nan_values: bool,
+    method: Literal["mean", "sum"],
+) -> "classes.BeliefsDataFrame":
+    """Upsample events with calendar units, splitting up each event on its own, because they differ in duration.
+
+    See upsample_beliefs_data_frame for the parameters.
+    """
+    if method not in ("mean", "sum"):
+        raise ValueError(f"Unsupported resampling method '{method}'.")
+    levels = []
+    if isinstance(df, classes.BeliefsDataFrame):
+        levels = [lvl for lvl in df.index.names if lvl != "event_start"]
+    from_resolution = df.event_resolution
+    timezone = getattr(getattr(df, "sensor", None), "timezone", None)
+    if levels:
+        df = df.reset_index(level=levels)
+    positions, starts, shares = tb_utils.split_events(
+        pd.DatetimeIndex(df.index), from_resolution, event_resolution, timezone
+    )
+    df = df.iloc[positions].copy()
+    df.index = starts.rename("event_start")
+    if method == "sum":
+        df["event_value"] = df["event_value"] * shares
+    if not keep_nan_values:
+        df = df.dropna()
+    if levels:
+        df = df.set_index(levels, append=True)
+    df.event_resolution = event_resolution
     return df
 
 
@@ -1368,6 +1477,8 @@ def upsample_beliefs_data_frame(
     from_event_resolution = df.event_resolution
     if from_event_resolution == timedelta(0):
         raise NotImplementedError("Cannot upsample from zero event resolution.")
+    if isinstance(from_event_resolution, NominalDuration):
+        return upsample_calendar_events(df, event_resolution, keep_nan_values, method)
     resample_ratio = pd.to_timedelta(to_offset(from_event_resolution)) / pd.Timedelta(
         event_resolution
     )
