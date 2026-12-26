@@ -361,6 +361,7 @@ def test_downsample_once_upsample_once_around_dst(
     downsampled_event_resolution = NominalDuration(days=1)
     upsampled_event_resolution = timedelta(minutes=10)
     start = pytz.timezone("Europe/Amsterdam").localize(datetime(2020, 3, 29, 0))
+    time_slot_sensor.timezone = "Europe/Amsterdam"  # whose calendar decides on days
     df = df_wxyz(
         time_slot_sensor, 25, 1, 1, 1, start
     )  # 1 deterministic belief per event

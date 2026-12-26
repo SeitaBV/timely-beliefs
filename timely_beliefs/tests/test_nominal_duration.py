@@ -690,6 +690,68 @@ def test_event_ends_and_knowledge_times(resolution, start, end, index_tz):
     assert back.convert_index_from_belief_horizon_to_time().equals(df)
 
 
+@pytest.mark.parametrize("n_belief_times", [1, 2])  # each has its own code path
+@pytest.mark.parametrize(
+    "resolution, freq, start, to",
+    [
+        (HOUR, "1h", "2026-03-28", "P1D"),
+        (HOUR, "1h", "2026-03-30", "P1M"),
+        (DAY, "D", "2026-03-20", "P7D"),
+        (DAY, "D", "2026-03-20", "P1M"),
+        (MONTH, "MS", "2025-10-01", "P3M"),
+        (MONTH, "MS", "2025-10-01", "P1Y"),
+        (MONTH, "MS", "2026-03-01", "P1D"),
+        (MONTH, "MS", "2026-03-01", "PT1H"),
+    ],
+)
+def test_resample_by_the_calendar_of_the_sensor(
+    resolution, freq, start, to, n_belief_times
+):
+    """Whichever timezone the event starts are given in, days, months and years are those of the sensor."""
+    end = "2026-05-01" if freq == "MS" else "2026-04-03"
+    df = daily_beliefs(start, end, n_belief_times, resolution, freq)
+    assert len(df)
+    expected = df.resample_events(to)
+    result = df.convert_timezone_of_event_timing_index("UTC").resample_events(to)
+    assert str(result.index.get_level_values("event_start").tz) == "UTC"
+    assert result.event_resolution == expected.event_resolution
+    pd.testing.assert_frame_equal(
+        result.convert_timezone_of_event_timing_index(TZ), expected, check_freq=False
+    )
+
+
+@pytest.mark.parametrize("n_belief_times", [1, 2])  # each has its own code path
+@pytest.mark.parametrize("to, days", [("P1D", [27, 28, 29, 30]), ("P2D", [27, 29])])
+def test_days_start_at_midnight(to, days, n_belief_times):
+    """Also if the data starts later."""
+    df = daily_beliefs("2026-03-27 06:00", "2026-03-31", n_belief_times, HOUR, "1h")
+    df["event_value"] = df.event_starts.day.astype(float)
+    result = df.resample_events(to)
+    assert list(result.event_starts.unique()) == [ts(f"2026-03-{d}") for d in days]
+    if to == "P1D":
+        assert list(result["event_value"].unique()) == days
+
+
+@pytest.mark.parametrize("method", ["asfreq", "first", "max"])
+@pytest.mark.parametrize("to", [DAY, MONTH, 12 * MONTH])
+def test_resample_instantaneous_events_by_the_calendar_of_the_sensor(to, method):
+    df = daily_beliefs("2025-12-01", "2026-04-02", 1, timedelta(0), "1h")
+    expected = resample_instantaneous_events(df, to, method)
+    assert len(expected)
+    result = resample_instantaneous_events(
+        df.convert_timezone_of_event_timing_index("UTC"), to, method
+    )
+    assert str(result.index.get_level_values("event_start").tz) == "UTC"
+    pd.testing.assert_frame_equal(
+        result.convert_timezone_of_event_timing_index(TZ), expected, check_freq=False
+    )
+
+
+def test_initialize_index_with_iso_duration():
+    index = initialize_index(ts("2026-01-01"), ts("2026-04-01"), "P1M")
+    assert list(index) == [ts("2026-01-01"), ts("2026-02-01"), ts("2026-03-01")]
+
+
 def test_subtract_resolution():
     ends = pd.DatetimeIndex([ts("2026-03-30"), ts("2026-04-01")])
     assert list(subtract_resolution(ends, DAY)) == [ts("2026-03-29"), ts("2026-03-31")]

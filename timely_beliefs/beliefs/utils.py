@@ -374,7 +374,6 @@ def join_beliefs(
     if output_resolution > input_resolution:
         # Create new BeliefsDataFrame with downsampled event_start
         to_nominal = isinstance(output_resolution, NominalDuration)
-        to_months = to_nominal and output_resolution.months
         if input_resolution == timedelta(0) or not (
             tb_utils.fits_in(input_resolution, output_resolution)
             if to_nominal
@@ -389,8 +388,8 @@ def join_beliefs(
             joined = probabilistic_nan_mean(
                 x, output_resolution, input_resolution, distribution=distribution
             )
-            if to_months:
-                # Start the event with its calendar month, also if the data starts later
+            if to_nominal:
+                # Start the event with its calendar day or month, also if the data starts later
                 joined.index = joined.index.set_levels([x.name[0]], level="event_start")
             return joined
 
@@ -1178,9 +1177,13 @@ def convert_to_timezone(
 if version.parse(pd.__version__) >= version.parse("1.4.0"):
 
     def initialize_index(
-        start: datetime, end: datetime, resolution: timedelta, inclusive: str = "left"
+        start: datetime,
+        end: datetime,
+        resolution: timedelta | NominalDuration | str,
+        inclusive: str = "left",
     ) -> pd.DatetimeIndex:
         """Initialize DatetimeIndex for event starts."""
+        resolution = tb_utils.parse_resolution(resolution)
         return pd.date_range(
             start=start,
             end=end,
@@ -1192,9 +1195,13 @@ if version.parse(pd.__version__) >= version.parse("1.4.0"):
 else:
 
     def initialize_index(
-        start: datetime, end: datetime, resolution: timedelta, inclusive: str = "left"
+        start: datetime,
+        end: datetime,
+        resolution: timedelta | NominalDuration | str,
+        inclusive: str = "left",
     ) -> pd.DatetimeIndex:
         """Initialize DatetimeIndex for event starts."""
+        resolution = tb_utils.parse_resolution(resolution)
         return pd.date_range(
             start=start, end=end, freq=resolution, closed=inclusive, name="event_start"
         )
@@ -1266,6 +1273,25 @@ def resampling_method_updates_event_resolution(method: str) -> bool:
     )
 
 
+def resample_by_calendar(
+    df: pd.DataFrame,
+    resolution: NominalDuration,
+    method: str,
+    sensor: "classes.Sensor" | None,
+) -> pd.DataFrame:
+    """Resample a frame indexed by event start, stepping through the calendar of the sensor.
+
+    Without a sensor, step through the calendar of the timezone of the index.
+    The result is indexed in the original timezone.
+    """
+    event_timezone = df.index.tz
+    if sensor is not None:
+        df = df.tz_convert(sensor.timezone)
+    # Pandas steps through the calendar of the index by itself
+    df = getattr(df.resample(tb_utils.resolution_to_bins(resolution)), method)()
+    return df if sensor is None else df.tz_convert(event_timezone)
+
+
 def resample_instantaneous_events(
     df: pd.DataFrame | "classes.BeliefsDataFrame",
     resolution: timedelta,
@@ -1315,10 +1341,7 @@ def resample_instantaneous_events(
     df = df.reset_index(level=levels_to_reset)
 
     if isinstance(resolution, NominalDuration):
-        # Pandas steps through the calendar by itself
-        resampled_df_offsets = [
-            getattr(df.resample(tb_utils.resolution_to_bins(resolution)), method)()
-        ]
+        resampled_df_offsets = [resample_by_calendar(df, resolution, method, sensor)]
         unique_offsets = []
     else:
         resampled_df_offsets = []

@@ -1955,6 +1955,18 @@ class BeliefsDataFrame(pd.DataFrame):
         return getattr(self.sensor, "timezone", None)
 
     @property
+    def _event_timing_index(self) -> pd.DatetimeIndex:
+        level = "event_start" if "event_start" in self.index.names else "event_end"
+        return self.index.get_level_values(level)
+
+    def _is_in_other_timezone(self) -> bool:
+        """Whether the event timing index has another timezone than the sensor."""
+        if self._calendar_timezone is None:
+            return False
+        calendar_timezone = pd.DatetimeIndex([], tz=self._calendar_timezone).tz
+        return str(self._event_timing_index.tz) != str(calendar_timezone)
+
+    @property
     def sources(self) -> pd.Index:
         """Shorthand to list the source of each belief in the BeliefsDataFrame."""
         # Todo: subclass pd.Index to create a BeliefSourceIndex?
@@ -2305,11 +2317,25 @@ class BeliefsDataFrame(pd.DataFrame):
         # Resample instantaneous sensors
         # The event resolution stays zero, but the event frequency is updated
         if df.event_resolution == timedelta(0):
-            if df.lineage.number_of_events != len(df):
-                raise NotImplementedError("Please file a GitHub ticket.")
-            if method != "mean":
+            if df.lineage.number_of_events != len(df) or method != "mean":
                 raise NotImplementedError("Please file a GitHub ticket.")
             return belief_utils.resample_instantaneous_events(df, event_resolution)
+
+        # Events with calendar units start and end by the calendar of the sensor
+        if isinstance(event_resolution, NominalDuration) and df._is_in_other_timezone():
+            event_timezone = df._event_timing_index.tz
+            return (
+                df.convert_timezone_of_event_timing_index(df._calendar_timezone)
+                .resample_events(
+                    event_resolution,
+                    distribution=distribution,
+                    keep_only_most_recent_belief=keep_only_most_recent_belief,
+                    keep_nan_values=keep_nan_values,
+                    boundary_policy=boundary_policy,
+                    method=method,
+                )
+                .convert_timezone_of_event_timing_index(event_timezone)
+            )
 
         # Take care of calendar units, whose duration depends on the events at hand
         from_resolution = belief_utils.match_calendar_units(df, event_resolution)
@@ -3033,11 +3059,9 @@ def downsample_beliefs_data_frame(
             getattr(df, "event_resolution", None),
         )
     df = df.reset_index(level=levels_to_reset)
-    # Calendar months start with the calendar, for which pandas takes no origin
-    to_months = (
-        isinstance(event_resolution, NominalDuration) and event_resolution.months
-    )
-    origin = {} if to_months else {"origin": "start"}
+    # Calendar days, months and years start with the calendar, instead of with the data
+    is_nominal = isinstance(event_resolution, NominalDuration)
+    origin = {} if is_nominal else {"origin": "start"}
 
     def aggregate(column: pd.DataFrame, att: str) -> pd.DataFrame:
         resampler = column.resample(
