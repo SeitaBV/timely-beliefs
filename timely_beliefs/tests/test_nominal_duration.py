@@ -2,6 +2,7 @@ import copy
 import pickle
 from datetime import datetime, timedelta
 
+import numpy as np
 import pandas as pd
 import pytest
 from pytz import utc
@@ -15,6 +16,7 @@ from timely_beliefs import (
     NominalDuration,
     Sensor,
 )
+from timely_beliefs.beliefs.probabilistic_utils import weighted_nan_mean
 from timely_beliefs.beliefs.utils import initialize_index
 from timely_beliefs.tests import session
 from timely_beliefs.utils import parse_resolution, parse_timedelta_like
@@ -245,17 +247,93 @@ def test_bins_start_with_the_calendar(iso, expected, n_belief_times):
 
 
 @pytest.mark.parametrize("n_belief_times", [1, 2])
-def test_downsample_months_to_a_year(n_belief_times):
-    """A year is not a multiple of 30 days, but it is a multiple of a calendar month."""
-    df = daily_beliefs(
-        "2025-01-01",
-        "2026-01-01",
-        n_belief_times,
-        NominalDuration.from_isoformat("P1M"),
-        "MS",
+@pytest.mark.parametrize("iso", ["P3M", "P1Y"])
+def test_mean_over_months_weighs_their_days(iso, n_belief_times):
+    """The mean over months equals the mean over their days, although February is shorter than the other months.
+
+    Also, a year is not a multiple of 30 days, but it is a multiple of a calendar month.
+    """
+    month = NominalDuration.from_isoformat("P1M")
+    dates = "2025-01-01", "2026-01-01"
+    months = daily_beliefs(*dates, n_belief_times, month, "MS")
+    days = daily_beliefs(*dates, n_belief_times)
+    result = months.resample_events(iso)["event_value"].tolist()
+    assert result == pytest.approx(days.resample_events(iso)["event_value"].tolist())
+
+
+@pytest.mark.parametrize("n_belief_times", [1, 2])
+def test_mean_over_months_ignores_nan_values(n_belief_times):
+    month = NominalDuration.from_isoformat("P1M")
+    df = daily_beliefs("2025-01-01", "2025-07-01", n_belief_times, month, "MS")
+    starts = df.index.get_level_values("event_start")
+    df.loc[starts.month.isin([3, 4, 5, 6]), "event_value"] = float("nan")
+    result = df.resample_events("P3M")["event_value"].tolist()
+    assert result[:n_belief_times] == pytest.approx(
+        [(1 * 31 + 2 * 28) / 59] * n_belief_times
     )
-    df = df.resample_events("P1Y")
-    assert list(df["event_value"]) == [6.5] * n_belief_times
+    assert all(pd.isna(result[n_belief_times:]))
+
+
+@pytest.mark.parametrize("n_belief_times", [1, 2])
+def test_sum_over_months_is_not_weighed(n_belief_times):
+    month = NominalDuration.from_isoformat("P1M")
+    df = daily_beliefs("2025-01-01", "2025-04-01", n_belief_times, month, "MS")
+    if n_belief_times == 1:
+        assert df.resample_events("P3M", method="sum")["event_value"].tolist() == [6]
+    else:
+        with pytest.raises(NotImplementedError):
+            df.resample_events("P3M", method="sum")
+
+
+def test_weighted_nan_mean():
+    nan = float("nan")
+    values = [[1, 2], [nan, 2], [nan, nan]]
+    result = weighted_nan_mean(values, 1, weights=np.array([3, 1]))
+    np.testing.assert_allclose(result, [1.25, 2, nan])
+
+
+def test_mean_over_probabilistic_months_weighs_their_days():
+    """Each of the four combinations of outcomes gets the weighted mean of its two values.
+
+    Two belief times make this take the code path for probabilistic beliefs.
+    """
+    tz = "Europe/Amsterdam"
+    starts = pd.DatetimeIndex(["2025-01-01", "2025-02-01"], tz=tz).repeat(2)
+    beliefs = pd.DataFrame(
+        {
+            "event_start": starts,
+            "belief_time": pd.Timestamp("2025-06-01", tz=tz),
+            "source": BeliefSource("test"),
+            "cumulative_probability": [0.5, 1] * 2,
+            "event_value": [1.0, 2.0, 10.0, 20.0],
+        }
+    )
+    later_beliefs = beliefs.assign(belief_time=pd.Timestamp("2025-06-02", tz=tz))
+    df = BeliefsDataFrame(
+        pd.concat([beliefs, later_beliefs]),
+        sensor=Sensor(
+            "test",
+            timezone=tz,
+            event_resolution=NominalDuration.from_isoformat("P1M"),
+        ),
+    )
+    result = df.resample_events("P3M")
+    assert result["event_value"].tolist() == pytest.approx(
+        [(31 * jan + 28 * feb) / 59 for feb in (10, 20) for jan in (1, 2)] * 2
+    )
+    assert result.index.get_level_values(
+        "cumulative_probability"
+    ).tolist() == pytest.approx([0.25, 0.5, 0.75, 1] * 2)
+
+
+def test_refuse_months_by_event_end():
+    """An event that ends on 1 April would end up in the second quarter."""
+    df = daily_beliefs("2026-01-01", "2026-06-01")
+    df.index = df.index.set_levels(
+        df.index.levels[0] + pd.DateOffset(days=1), level="event_start"
+    ).rename({"event_start": "event_end"})
+    with pytest.raises(NotImplementedError, match="by event_end"):
+        df.resample_events("P3M")
 
 
 def test_refuse_other_numbers_of_months():

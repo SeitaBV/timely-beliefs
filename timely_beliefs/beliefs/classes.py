@@ -2957,6 +2957,8 @@ def downsample_beliefs_data_frame(
     """Because df.resample().agg() doesn't behave nicely for subclassed DataFrames,
     we aggregate each index level and column separately against the resampled event_start level,
     and then recombine them afterwards.
+
+    The mean event value of calendar months is weighed by their number of days.
     """
     index_levels = df.index.names
     belief_timing_col = (
@@ -2964,19 +2966,33 @@ def downsample_beliefs_data_frame(
     )
     event_timing_col = "event_start" if "event_start" in index_levels else "event_end"
     levels_to_reset = [lvl for lvl in index_levels if lvl != event_timing_col]
+    weights = None
+    if col_att_dict.get("event_value") == "mean":
+        weights = tb_utils.get_mean_weights(
+            df.index.get_level_values(event_timing_col),
+            getattr(df, "event_resolution", None),
+        )
+    df = df.reset_index(level=levels_to_reset)
+    # Calendar months start with the calendar, for which pandas takes no origin
+    to_months = getattr(event_resolution, "nominal_months", 0)
+    origin = {} if to_months else {"origin": "start"}
+
+    def aggregate(column: pd.DataFrame, att: str) -> pd.DataFrame:
+        resampler = column.resample(
+            tb_utils.resolution_to_bins(event_resolution), **origin
+        )
+        return getattr(resampler, att)()
+
+    def aggregate_column(col: str, att: str) -> pd.DataFrame:
+        column = df[col].to_frame()
+        if col != "event_value" or weights is None:
+            return aggregate(column, att)
+        return aggregate(column.mul(weights, axis=0), "sum") / aggregate(
+            column.notna().mul(weights, axis=0), "sum"
+        )
+
     df = pd.concat(
-        [
-            getattr(
-                df.reset_index(level=levels_to_reset)[col]
-                .to_frame()
-                .resample(
-                    tb_utils.resolution_to_bins(event_resolution),
-                    origin="start",
-                ),
-                att,
-            )()
-            for col, att in col_att_dict.items()
-        ],
+        [aggregate_column(col, att) for col, att in col_att_dict.items()],
         axis=1,
     ).set_index([belief_timing_col, "source", "cumulative_probability"], append=True)
     df.event_resolution = event_resolution

@@ -5,6 +5,7 @@ import warnings
 from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
+import numpy as np
 import pandas as pd
 import pytz
 from pandas.tseries.frequencies import to_offset
@@ -247,6 +248,22 @@ def fits_in_calendar_months(resolution: timedelta, output: NominalDuration) -> b
     if days:
         return days == 1 and not time
     return time > timedelta(0) and timedelta(days=1) % time == timedelta(0)
+
+
+def get_mean_weights(
+    event_starts: pd.DatetimeIndex, resolution: timedelta
+) -> np.ndarray | None:
+    """Get the number of days in each event if it lasts a number of calendar months, to weigh the events by when taking their mean.
+
+    Returns None for any other resolution, for which each event weighs the same.
+    """
+    months = getattr(resolution, "nominal_months", 0)
+    if not months:
+        return None
+    local_starts = pd.DatetimeIndex(event_starts).tz_localize(None)
+    return np.asarray(
+        (local_starts + pd.DateOffset(months=months) - local_starts).days, dtype=float
+    )
 
 
 def add_resolution(

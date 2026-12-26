@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from functools import partial
 from itertools import product
 from statistics import NormalDist
 from typing import Callable
@@ -106,13 +107,26 @@ def interpret_complete_cdf(
     return cdfs
 
 
+def weighted_nan_mean(
+    values: list | np.ndarray, axis: int | None = None, *, weights: np.ndarray
+) -> np.ndarray | float:
+    """Like np.nanmean, but weighing the values along the last axis."""
+    values = np.asarray(values, dtype=float)
+    weights = np.where(np.isnan(values), 0, weights)
+    with np.errstate(invalid="ignore"):  # only nan values make a nan mean
+        return np.nansum(values * weights, axis=axis) / np.sum(weights, axis=axis)
+
+
 def probabilistic_nan_mean(
     df: "classes.BeliefsDataFrame",
     output_resolution,
     input_resolution,
     distribution: str | None = None,
 ) -> "classes.BeliefsDataFrame":
-    """Calculate the mean value while ignoring nan values."""
+    """Calculate the mean value while ignoring nan values.
+
+    Calendar months are weighed by their number of days.
+    """
 
     if output_resolution < input_resolution:
         raise ValueError(
@@ -122,6 +136,12 @@ def probabilistic_nan_mean(
 
     # Extract the probabilistic values that will serve as marginal distributions
     event_starts = df.groupby("event_start", group_keys=False).groups.keys()
+    weights = tb_utils.get_mean_weights(
+        pd.DatetimeIndex(event_starts), input_resolution
+    )
+    agg_function = (
+        np.nanmean if weights is None else partial(weighted_nan_mean, weights=weights)
+    )
     cdf_v = []
     cdf_p = []
     for event_start in event_starts:
@@ -133,13 +153,13 @@ def probabilistic_nan_mean(
     if distribution is None:
         cdf_p, cdf_v = interpret_complete_cdf(cdf_p, cdf_v)
         cdf_p, cdf_v = multivariate_marginal_to_univariate_joint_cdf(
-            cdf_p, cdf_v, agg_function=np.nanmean
+            cdf_p, cdf_v, agg_function=agg_function
         )
     else:
         cdfs = interpret_complete_cdf(cdf_p, cdf_v, distribution=distribution)
         # Todo: allow passing a copula to this function
         cdf_p, cdf_v = multivariate_marginal_to_univariate_joint_cdf(
-            cdfs, agg_function=np.nanmean
+            cdfs, agg_function=agg_function
         )
 
     # Build up new BeliefsDataFrame slice with the new probabilistic values

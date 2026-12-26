@@ -426,14 +426,17 @@ def check_calendar_units(df: "classes.BeliefsDataFrame", event_resolution: timed
             raise NotImplementedError(
                 f"Cannot resample {from_to}, because these events end at other times."
             )
-    elif (
-        event_resolution > df.event_resolution
-        and getattr(event_resolution, "nominal_months", 0)
-        and not tb_utils.fits_in_calendar_months(df.event_resolution, event_resolution)
+    elif event_resolution > df.event_resolution and getattr(
+        event_resolution, "nominal_months", 0
     ):
-        raise NotImplementedError(
-            f"Cannot downsample {from_to}, because these events do not fit in calendar months."
-        )
+        if not tb_utils.fits_in_calendar_months(df.event_resolution, event_resolution):
+            raise NotImplementedError(
+                f"Cannot downsample {from_to}, because these events do not fit in calendar months."
+            )
+        if "event_start" not in df.index.names:
+            raise NotImplementedError(
+                f"Cannot downsample {from_to} by event_end. Please convert the index to event_start first."
+            )
 
 
 def resample_event_start(
