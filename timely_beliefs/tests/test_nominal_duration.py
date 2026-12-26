@@ -17,6 +17,7 @@ from timely_beliefs import (
 )
 from timely_beliefs.beliefs.utils import initialize_index
 from timely_beliefs.tests import session
+from timely_beliefs.utils import parse_resolution, parse_timedelta_like
 
 DAY = timedelta(days=1)
 
@@ -203,3 +204,108 @@ def test_downsample_to_calendar_months(n_belief_times):
     assert list(df.index.get_level_values("event_start")) == [
         pd.Timestamp(f"2026-{month:02}-01", tz="UTC") for month in (1, 2, 3)
     ]
+
+
+def daily_beliefs(
+    start: str, end: str, n_belief_times: int = 1, event_resolution=DAY, freq="D"
+) -> BeliefsDataFrame:
+    """Beliefs from start up to end, in Amsterdam time, with the number of the month as value."""
+    tz = "Europe/Amsterdam"
+    event_starts = pd.date_range(start, end, freq=freq, tz=tz)[:-1]
+    source = BeliefSource("test")
+    return pd.concat(
+        BeliefsDataFrame(
+            pd.Series(event_starts.month.astype(float), index=event_starts),
+            sensor=Sensor("test", timezone=tz, event_resolution=event_resolution),
+            source=source,
+            belief_time=pd.Timestamp("2027-01-01", tz=tz) + i * DAY,
+        )
+        for i in range(n_belief_times)
+    )
+
+
+@pytest.mark.parametrize("n_belief_times", [1, 2])  # each has its own code path
+@pytest.mark.parametrize(
+    "iso, expected",
+    [
+        ("P1M", ["2025-11-01", "2025-12-01", "2026-01-01", "2026-02-01"]),
+        ("P3M", ["2025-10-01", "2026-01-01"]),
+        ("P1Y", ["2025-01-01", "2026-01-01"]),
+    ],
+)
+def test_bins_start_with_the_calendar(iso, expected, n_belief_times):
+    """Bins start with the calendar month, quarter or year, even if the data starts halfway."""
+    df = daily_beliefs("2025-11-15", "2026-02-10", n_belief_times)
+    df = df.resample_events(iso)
+    assert df.event_resolution.isoformat() == iso
+    df = df.xs(df.lineage.belief_times[-1], level="belief_time")
+    assert list(df.index.get_level_values("event_start")) == [
+        pd.Timestamp(t, tz="Europe/Amsterdam") for t in expected
+    ]
+
+
+@pytest.mark.parametrize("n_belief_times", [1, 2])
+def test_downsample_months_to_a_year(n_belief_times):
+    """A year is not a multiple of 30 days, but it is a multiple of a calendar month."""
+    df = daily_beliefs(
+        "2025-01-01",
+        "2026-01-01",
+        n_belief_times,
+        NominalDuration.from_isoformat("P1M"),
+        "MS",
+    )
+    df = df.resample_events("P1Y")
+    assert list(df["event_value"]) == [6.5] * n_belief_times
+
+
+def test_refuse_other_numbers_of_months():
+    with pytest.raises(NotImplementedError, match="P2M"):
+        daily_beliefs("2025-11-15", "2026-02-10").resample_events("P2M")
+
+
+@pytest.mark.parametrize("n_belief_times", [1, 2])
+@pytest.mark.parametrize("days", [7, 30])
+def test_refuse_events_that_do_not_fit_in_months(days, n_belief_times):
+    """Events of a week or 30 days can start in one month and end in another."""
+    df = daily_beliefs(
+        "2026-01-01", "2026-06-01", n_belief_times, days * DAY, f"{days}D"
+    )
+    with pytest.raises(NotImplementedError, match=f"from P{days}D to P1M"):
+        df.resample_events("P1M")
+
+
+@pytest.mark.parametrize("a, b", [("P1D", "PT24H"), ("PT24H", "P1D")])
+def test_resample_between_a_calendar_day_and_24_hours(a, b):
+    """The two only differ on days with a clock change."""
+    resolution = NominalDuration.from_isoformat(a)
+    df = daily_beliefs("2026-03-20", "2026-03-28", event_resolution=resolution)
+    resampled = df.resample_events(b)
+    assert resampled.event_resolution.isoformat() == b
+    pd.testing.assert_frame_equal(pd.DataFrame(resampled), pd.DataFrame(df))
+    # A regular timedelta does not say which of the two it means
+    assert df.resample_events(DAY).event_resolution.isoformat() == a
+
+    df = daily_beliefs("2026-03-28", "2026-03-31", event_resolution=resolution)
+    with pytest.raises(NotImplementedError, match=f"from {a} to {b}"):
+        df.resample_events(b)
+
+
+@pytest.mark.parametrize(
+    "resolution, expected",
+    [
+        ("P1M", (1, 0, timedelta(0))),
+        ("P1D", (0, 1, timedelta(0))),
+        ("PT24H", (0, 0, DAY)),
+        ("P1DT12H", (0, 0, 1.5 * DAY)),
+    ],
+)
+def test_parse_resolution(resolution, expected):
+    assert parse_resolution(resolution).parts == expected
+
+
+@pytest.mark.parametrize("td", ["P1M", "P3M", "P1Y", "P1Y2M3DT4H"])
+def test_months_are_no_fixed_time(td):
+    """A belief horizon, for example, cannot be a month. Pandas would read P1M as 1 minute."""
+    with pytest.raises(ValueError, match="not parse"):
+        parse_timedelta_like(td)
+    assert parse_timedelta_like("P1DT5M") == timedelta(days=1, minutes=5)

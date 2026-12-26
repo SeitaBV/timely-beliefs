@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import warnings
 from datetime import datetime, timedelta, timezone
 from typing import Sequence
@@ -8,7 +9,7 @@ import pandas as pd
 import pytz
 from pandas.tseries.frequencies import to_offset
 
-from timely_beliefs.nominal_duration import NominalDuration
+from timely_beliefs.nominal_duration import ISO_DURATION, NominalDuration
 
 
 def parse_timedelta_like(
@@ -21,6 +22,8 @@ def parse_timedelta_like(
     For these cases, Pandas (since 0.25) gives a FutureWarning, warning that support for these units will be removed.
     This function throws a ValueError in case Pandas gives a FutureWarning.
     https://pandas.pydata.org/docs/whatsnew/v0.25.0.html#deprecations
+    It also throws a ValueError for ISO 8601 durations with months or years, because Pandas reads P1M as 1 minute.
+    Use parse_resolution for those.
 
     :param td: timedelta-like object
     :param variable_name: used to give a better error message in case the variable failed to parse
@@ -32,6 +35,8 @@ def parse_timedelta_like(
             # Other warnings (e.g. a DeprecationWarning pandas 2 emits on numpy 2.5) reach the caller unchanged.
             warnings.simplefilter("error", FutureWarning)
             if isinstance(td, str):
+                if re.match(r"[-+]?P[^T]*[MY]", td):
+                    raise ValueError("the length of a month or year varies.")
                 try:
                     td = pd.Timedelta(td)
                 except ValueError as e:
@@ -48,6 +53,23 @@ def parse_timedelta_like(
             f"Could not parse {variable_name if variable_name else 'timedelta'} {td}, because {e}"
         )
     return td
+
+
+def parse_resolution(
+    resolution: timedelta | str | pd.Timedelta | None,
+    variable_name: str = "event_resolution",
+) -> timedelta | None:
+    """Parse an event resolution like parse_timedelta_like does, but keep the calendar units of an ISO 8601 duration such as P1M or P1D."""
+    if isinstance(resolution, str) and ISO_DURATION.fullmatch(resolution):
+        try:
+            nominal = NominalDuration.from_isoformat(resolution)
+        except ValueError:
+            return parse_timedelta_like(resolution, variable_name)
+        if nominal.time and not nominal.nominal_months:
+            # As in from_postgres, days next to a time of day are fixed time
+            return NominalDuration(time=timedelta(0) + nominal)
+        return nominal
+    return parse_timedelta_like(resolution, variable_name)
 
 
 def parse_datetime_like(
@@ -181,13 +203,58 @@ def resolution_to_bins(
 ) -> timedelta | pd.Timedelta | pd.DateOffset:
     """Turn a resolution into the offset that pandas resamples or groups by, given that it cannot do so by a DateOffset of months.
 
-    Calendar months become bins that start on the first day of the month.
+    Calendar months, quarters and years become bins that start on the first day of the calendar month, quarter or year,
+    regardless of when the data starts.
+    Pandas has no such bins for other numbers of months: it would start counting from the first month in the data.
     """
-    if isinstance(resolution, NominalDuration):
+    if isinstance(resolution, NominalDuration) and resolution.nominal_months:
         months, days, time = resolution.parts
-        if months and not days and not time:
-            return pd.offsets.MonthBegin(months)
+        if not days and not time:
+            if months == 1:
+                return pd.offsets.MonthBegin()
+            if months == 3:
+                return pd.offsets.QuarterBegin(startingMonth=1)
+            if months % 12 == 0:
+                return pd.offsets.YearBegin(months // 12)
+        raise NotImplementedError(
+            f"Cannot resample to {resolution.isoformat()}. For calendar months, only P1M, P3M and whole years are supported."
+        )
     return resolution_to_offset(resolution)
+
+
+def is_same_resolution(a: timedelta, b: timedelta) -> bool:
+    """Whether two resolutions have the same calendar units, too.
+
+    A regular timedelta does not say which units it means, so it is the same as any resolution of equal length in days and hours.
+    """
+    if a != b:
+        return False
+    if not isinstance(a, NominalDuration) or not isinstance(b, NominalDuration):
+        a_months, b_months = (getattr(td, "nominal_months", 0) for td in (a, b))
+        return a_months == b_months
+    return a.parts == b.parts
+
+
+def isoformat_resolution(resolution: timedelta) -> str:
+    return NominalDuration.from_timedelta(resolution).isoformat()
+
+
+def fits_in_calendar_months(resolution: timedelta, output: NominalDuration) -> bool:
+    """Whether events of the given resolution can be told to fall within one output event, given that the latter lasts a number of months."""
+    months, days, time = NominalDuration.from_timedelta(resolution).parts
+    if months:
+        return not days and not time and output.nominal_months % months == 0
+    if days:
+        return days == 1 and not time
+    return time > timedelta(0) and timedelta(days=1) % time == timedelta(0)
+
+
+def add_resolution(
+    event_starts: pd.DatetimeIndex, resolution: timedelta
+) -> pd.DatetimeIndex:
+    """Get the end of each event, stepping through the calendar for calendar units."""
+    months, days, time = NominalDuration.from_timedelta(resolution).parts
+    return event_starts + pd.DateOffset(months=months, days=days) + time
 
 
 def infer_frequency(index: pd.DatetimeIndex) -> pd.DateOffset | None:

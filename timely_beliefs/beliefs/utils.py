@@ -358,13 +358,26 @@ def join_beliefs(
 
     if output_resolution > input_resolution:
         # Create new BeliefsDataFrame with downsampled event_start
-        if input_resolution == timedelta(
-            0
-        ) or output_resolution % input_resolution != timedelta(0):
+        to_months = bool(getattr(output_resolution, "nominal_months", 0))
+        if input_resolution == timedelta(0) or not (
+            tb_utils.fits_in_calendar_months(input_resolution, output_resolution)
+            if to_months
+            else output_resolution % input_resolution == timedelta(0)
+        ):
             raise NotImplementedError(
                 "Cannot downsample from resolution %s to %s."
                 % (input_resolution, output_resolution)
             )
+
+        def join_bin(x: "classes.BeliefsDataFrame") -> "classes.BeliefsDataFrame":
+            joined = probabilistic_nan_mean(
+                x, output_resolution, input_resolution, distribution=distribution
+            )
+            if to_months:
+                # Start the event with its calendar month, also if the data starts later
+                joined.index = joined.index.set_levels([x.name[0]], level="event_start")
+            return joined
+
         df = df.groupby(
             [
                 pd.Grouper(
@@ -376,9 +389,7 @@ def join_beliefs(
             ],
             group_keys=False,
         ).apply(
-            lambda x: probabilistic_nan_mean(
-                x, output_resolution, input_resolution, distribution=distribution
-            )
+            join_bin
         )  # Todo: allow customisation for aggregating event values
         # df = probabilistic_nan_mean(
         #     df, output_resolution, input_resolution, distribution=distribution
@@ -399,6 +410,32 @@ def join_beliefs(
     return df
 
 
+def check_calendar_units(df: "classes.BeliefsDataFrame", event_resolution: timedelta):
+    """Raise a NotImplementedError if the events cannot be resampled because of the calendar units of either resolution."""
+    if df.empty or df.event_resolution == timedelta(0):
+        return
+    from_to = "from %s to %s" % (
+        tb_utils.isoformat_resolution(df.event_resolution),
+        tb_utils.isoformat_resolution(event_resolution),
+    )
+    if event_resolution == df.event_resolution:
+        # Equal as a timedelta, but possibly with other calendar units, such as P1D and PT24H
+        if not tb_utils.add_resolution(df.event_starts, event_resolution).equals(
+            tb_utils.add_resolution(df.event_starts, df.event_resolution)
+        ):
+            raise NotImplementedError(
+                f"Cannot resample {from_to}, because these events end at other times."
+            )
+    elif (
+        event_resolution > df.event_resolution
+        and getattr(event_resolution, "nominal_months", 0)
+        and not tb_utils.fits_in_calendar_months(df.event_resolution, event_resolution)
+    ):
+        raise NotImplementedError(
+            f"Cannot downsample {from_to}, because these events do not fit in calendar months."
+        )
+
+
 def resample_event_start(
     df: "classes.BeliefsDataFrame",
     output_resolution: timedelta,
@@ -408,7 +445,7 @@ def resample_event_start(
 ) -> "classes.BeliefsDataFrame":
     """For a unique source. Also assumes belief_time is one of the index levels."""
 
-    if input_resolution == output_resolution:
+    if tb_utils.is_same_resolution(input_resolution, output_resolution):
         return df
 
     # Determine unique set of belief times, sorted from past to present
@@ -992,7 +1029,7 @@ def resample_events(
         return df
     df = df.set_index("event_start")
     if resolution is not None:
-        resolution = tb_utils.parse_timedelta_like(resolution)
+        resolution = tb_utils.parse_resolution(resolution)
         index = initialize_index(
             start=df.index[0], end=df.index[-1] + resolution, resolution=resolution
         )

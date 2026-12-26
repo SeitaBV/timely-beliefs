@@ -1698,7 +1698,7 @@ class BeliefsDataFrame(pd.DataFrame):
                     )
 
         assign_sensor_and_event_resolution(
-            self, sensor, tb_utils.parse_timedelta_like(event_resolution)
+            self, sensor, tb_utils.parse_resolution(event_resolution)
         )
 
     def append_from_time_series(
@@ -2241,12 +2241,13 @@ class BeliefsDataFrame(pd.DataFrame):
         :param boundary_policy: When upsampling to instantaneous events,
                                 take the 'max', 'min' or 'first' value at event boundaries.
         """
-        event_resolution = tb_utils.parse_timedelta_like(event_resolution)
-        if event_resolution == self.event_resolution:
+        event_resolution = tb_utils.parse_resolution(event_resolution)
+        if tb_utils.is_same_resolution(event_resolution, self.event_resolution):
             return self
         df = self.copy()  # avoid inplace operation
 
-        if df.empty:
+        belief_utils.check_calendar_units(df, event_resolution)
+        if df.empty or event_resolution == self.event_resolution:
             df.event_resolution = event_resolution
             return df
 
