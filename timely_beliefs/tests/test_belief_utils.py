@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from timely_beliefs import BeliefsDataFrame, Sensor
+from timely_beliefs import BeliefsDataFrame, NominalDuration, Sensor
 from timely_beliefs.beliefs.probabilistic_utils import get_median_belief
 from timely_beliefs.beliefs.utils import (
     propagate_beliefs,
@@ -344,6 +344,6 @@ def test_initialize_index_steps_by_calendar_days_across_dst():
     index = initialize_index(
         start=amsterdam.localize(datetime(2026, 10, 24)),
         end=amsterdam.localize(datetime(2026, 10, 28)),
-        resolution=timedelta(days=1),
+        resolution=NominalDuration(days=1),
     )
     assert [(t.day, t.hour) for t in index] == [(24, 0), (25, 0), (26, 0), (27, 0)]

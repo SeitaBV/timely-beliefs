@@ -12,6 +12,7 @@ from isodate import (
     parse_duration,
 )
 
+from timely_beliefs.nominal_duration import NominalDuration
 from timely_beliefs.sensors.func_store import knowledge_horizons
 from timely_beliefs.sensors.func_store.utils import (  # noqa F401; third parties may have historically imported datetime_x_days_ago_at_y_oclock from here
     datetime_x_days_ago_at_y_oclock,
@@ -62,17 +63,28 @@ def eval_verified_knowledge_horizon_fnc(
     requested_fnc_name: str,
     par: dict,
     event_start: datetime | pd.DatetimeIndex | None = None,
-    event_resolution: timedelta = None,
+    event_resolution: timedelta | pd.TimedeltaIndex | NominalDuration | None = None,
     get_bounds: bool = False,
 ) -> timedelta | tuple[timedelta, timedelta]:
     """Evaluate knowledge horizon function to return a knowledge horizon.
     Only function names that represent Callable objects in our function store can be evaluated.
     If get_bounds is True, a tuple is returned with bounds on the possible return value.
 
+    An event resolution with calendar units is only supported to get bounds. Otherwise, pass its absolute duration for the given event start.
+
     Note that all knowledge horizons are anchored to the event start.
     Some knowledge horizon functions depend on the actual event start,
     while others depend only on the event resolution, or neither.
     """
+    if get_bounds and isinstance(event_resolution, NominalDuration):
+        # How long an event lasts depends on when it starts
+        all_bounds = [
+            eval_verified_knowledge_horizon_fnc(
+                requested_fnc_name, par, event_start, duration, get_bounds=True
+            )
+            for duration in event_resolution.bounds()
+        ]
+        return min(low for low, _ in all_bounds), max(high for _, high in all_bounds)
     for verified_fnc_name, verified_fnc_specs in FUNC_STORE.items():
         verified_fnc = verified_fnc_specs["fnc"]
         if verified_fnc_name == requested_fnc_name:

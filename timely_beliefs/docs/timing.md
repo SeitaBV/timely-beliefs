@@ -30,6 +30,13 @@ We define the resolution to be a fixed property of the sensor. For example:
 In `timely-beliefs`, we make a distinction between two temporal concepts:
 
 - **`event_resolution`**: The duration of an individual event (`event_end - event_start`). It is an intrinsic property of the sensor representing the integration window over which a physical or economic quantity is measured or defined (e.g. 15-minute average power, 3-second wind speed, or `0` for instantaneous temperature).
+  An event resolution is either absolute or nominal:
+  - A `timedelta` is an absolute duration, so `timedelta(days=1)` lasts 24 hours, also on a day with a clock change.
+  - A `NominalDuration` has calendar units, such as `tb.NominalDuration(days=1)` or `tb.NominalDuration(months=1)`. Each event then ends, and is known, by the calendar of the sensor's timezone.
+    Resampling to calendar units follows that calendar, too, whichever timezone the event starts are given in. So set the timezone of a sensor (by default, it is UTC).
+
+  In ISO 8601 notation, `P1D`, `P1M` and `P1Y` are nominal, and `PT24H` is absolute. The database tells them apart, too.
+  To compare a nominal with an absolute duration, use `<`, `<=`, `>` or `>=` if the outcome does not depend on the date (such as `timedelta(hours=2) < tb.NominalDuration(days=1)`; otherwise, this raises a `ValueError`), or get the absolute duration for a given start, using `anchor(start)`.
 - **`event_frequency`**: The duration between consecutive event observations in a time series (i.e. how often events are recorded or spaced in time).
 
 ### Four common configurations

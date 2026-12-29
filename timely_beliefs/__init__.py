@@ -1,6 +1,11 @@
 # isort: skip_file
 # flake8: noqa
 
+from timely_beliefs.nominal_duration import (  # isort:skip
+    NominalDuration,
+    format_iso_duration,
+    parse_iso_duration,
+)
 from timely_beliefs.sensors.classes import DBSensor, Sensor, SensorDBMixin  # isort:skip
 from timely_beliefs.sources.classes import (  # isort:skip
     BeliefSource,

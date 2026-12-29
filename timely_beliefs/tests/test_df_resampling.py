@@ -8,7 +8,13 @@ import pytest
 import pytz
 from pytest import approx
 
-from timely_beliefs import BeliefsDataFrame, BeliefSource, Sensor, TimedBelief
+from timely_beliefs import (
+    BeliefsDataFrame,
+    BeliefSource,
+    NominalDuration,
+    Sensor,
+    TimedBelief,
+)
 from timely_beliefs.beliefs.classes import downsample_beliefs_data_frame
 from timely_beliefs.beliefs.utils import resample_instantaneous_events
 from timely_beliefs.examples.beliefs_data_frames import sixteen_probabilistic_beliefs
@@ -352,9 +358,10 @@ def test_downsample_once_upsample_once_around_dst(
     ],
 ):
     """Fast track resampling is enabled because the data contains 1 deterministic belief per event and a unique belief time and source."""
-    downsampled_event_resolution = timedelta(hours=24)
+    downsampled_event_resolution = NominalDuration(days=1)
     upsampled_event_resolution = timedelta(minutes=10)
     start = pytz.timezone("Europe/Amsterdam").localize(datetime(2020, 3, 29, 0))
+    time_slot_sensor.timezone = "Europe/Amsterdam"  # whose calendar decides on days
     df = df_wxyz(
         time_slot_sensor, 25, 1, 1, 1, start
     )  # 1 deterministic belief per event
@@ -390,11 +397,9 @@ def test_downsample_once_upsample_once_around_dst(
     print(df_resampled_3)
     assert (
         len(df_resampled_3)
-        == len(df_resampled_1)
-        * df_resampled_1.event_resolution
-        / df_resampled_3.event_resolution
+        == len(df_resampled_1) * timedelta(hours=24) / df_resampled_3.event_resolution
         - timedelta(hours=1) / upsampled_event_resolution
-    )  # 12*24*2 - 12 (for DST transition) -> if this fails, https://github.com/pandas-dev/pandas/issues/35248 might have been fixed. If so, remove the - 12 to fix the test
+    )  # the first of the two days has 23 hours
     assert (
         df_resampled_3.index.get_level_values("event_start")[1]
         == pd.Timestamp(start) + upsampled_event_resolution
