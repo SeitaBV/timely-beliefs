@@ -12,6 +12,9 @@ When downsampling, so can having many different belief times, unless you pass `k
 
 ## Upsampling
 
+Each belief is repeated for its own sub-events, and keeps its own belief time.
+Missing values are left out, unless you pass `keep_nan_values=True`.
+
 Upsample to events with a resolution of 5 minutes:
 
     >>> from datetime import timedelta
