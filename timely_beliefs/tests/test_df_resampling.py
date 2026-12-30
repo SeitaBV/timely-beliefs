@@ -880,6 +880,101 @@ def test_downsampling_only_missing_values(method, source_names, n_values):
     assert df["event_value"].isna().all()
 
 
+def beliefs_revised_after_a_day(
+    old: dict[str, list[float]], new: dict[str, list[float]]
+) -> BeliefsDataFrame:
+    """Quarter-hourly events, for which each source replaces its old values by its new values a day later."""
+    sensor = Sensor("test", event_resolution=timedelta(minutes=15))
+    sources = {name: BeliefSource(name) for name in old}
+    return BeliefsDataFrame(
+        [
+            TimedBelief(
+                sensor,
+                sources[name],
+                event_start=event_start,
+                belief_time=pd.Timestamp(belief_time, tz="UTC"),
+                event_value=value,
+            )
+            for belief_time, values in (("2024-12-01", old), ("2024-12-02", new))
+            for name in values
+            for event_start, value in zip(
+                pd.date_range(
+                    "2025-01-01", periods=len(values[name]), freq="15min", tz="UTC"
+                ),
+                values[name],
+            )
+        ]
+    )
+
+
+@pytest.mark.parametrize("by_horizon", [False, True])
+@pytest.mark.parametrize("source_names", [["a"], ["a", "b"]])
+@pytest.mark.parametrize(
+    "method, expected",
+    [
+        ("mean", 250),
+        ("sum", 1000),
+        ("max", 400),
+        ("min", 100),
+        ("first", 100),
+        ("last", 400),
+    ],
+)
+def test_downsampling_only_the_most_recent_beliefs(
+    method, expected, source_names, by_horizon
+):
+    """Older beliefs about the same events do not affect the result."""
+    df = beliefs_revised_after_a_day(
+        old={name: [1, 2, 3, 4000] for name in source_names},
+        new={name: [100, 200, 300, 400] for name in source_names},
+    )
+    if by_horizon:
+        df = df.convert_index_from_belief_time_to_horizon()
+    result = df.resample_events(
+        timedelta(hours=1), method=method, keep_only_most_recent_belief=True
+    )
+    assert list(result["event_value"]) == approx([expected] * len(source_names))
+    assert result.event_resolution == timedelta(hours=1)
+    assert result.sensor == df.sensor
+    assert result.index.names == df.index.names
+    if not by_horizon:
+        assert set(result.index.get_level_values("belief_time")) == {
+            pd.Timestamp("2024-12-02", tz="UTC")
+        }
+
+
+@pytest.mark.parametrize("source_names", [["a"], ["a", "b"]])
+def test_upsampling_only_the_most_recent_beliefs(source_names):
+    """Each sub-event gets the most recent belief only."""
+    df = beliefs_revised_after_a_day(
+        old={name: [1, 2] for name in source_names},
+        new={name: [100, 200] for name in source_names},
+    )
+    result = df.resample_events(timedelta(minutes=5), keep_only_most_recent_belief=True)
+    for name in source_names:
+        values = result[result.index.get_level_values("source").map(str) == name]
+        assert list(values["event_value"]) == 3 * [100] + 3 * [200]
+
+
+def test_resampling_only_the_most_recent_beliefs_with_missing_values():
+    """A missing value does not replace an older value, and events without any value are kept."""
+    nan = np.nan
+    df = beliefs_revised_after_a_day(
+        # Source b revises nothing, and misses its first value
+        old={"a": [1, 2, 3, nan], "b": [nan, 10, 10, 10]},
+        new={"a": [100, nan, 300, nan]},
+    )
+    kwargs = dict(keep_only_most_recent_belief=True)
+    result = df.resample_events(timedelta(hours=1), **kwargs)
+    assert list(result["event_value"]) == approx([(100 + 2 + 300) / 3, 10])
+    assert set(result.index.get_level_values("event_start")) == {
+        pd.Timestamp("2025-01-01", tz="UTC")
+    }
+    result = df.resample_events(timedelta(minutes=5), keep_nan_values=True, **kwargs)
+    assert len(result) == 2 * 4 * 3
+    assert result["event_value"].isna().sum() == 2 * 3
+
+
 @pytest.mark.parametrize("source_names", [["A"], ["A", "B"]])
 def test_sum_over_a_gap_is_not_zero(source_names):
     """An hour without any beliefs gets no value."""
