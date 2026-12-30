@@ -2382,8 +2382,13 @@ class BeliefsDataFrame(pd.DataFrame):
         # - only the most recent belief is needed, or
         # - we are upsampling, or
         # - all beliefs share a common belief time
+        # probabilistic beliefs only take the fast track towards instantaneous events, which keeps each distribution as is
         if (
             df.lineage.number_of_beliefs == df.lineage.number_of_events
+            and (
+                df.lineage.number_of_probabilistic_beliefs == 0
+                or event_resolution == timedelta(0)
+            )
             and (
                 keep_only_most_recent_belief
                 or not downsampling
