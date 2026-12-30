@@ -3082,14 +3082,17 @@ def downsample_beliefs_data_frame(
     is_nominal = isinstance(event_resolution, NominalDuration)
     origin = {} if is_nominal else {"origin": "start"}
 
-    def aggregate(column: pd.DataFrame, att: str) -> pd.DataFrame:
+    def aggregate(column: pd.DataFrame, att: str, **kwargs) -> pd.DataFrame:
         resampler = column.resample(
             tb_utils.resolution_to_bins(event_resolution), **origin
         )
-        return getattr(resampler, att)()
+        return getattr(resampler, att)(**kwargs)
 
     def aggregate_column(col: str, att: str) -> pd.DataFrame:
         column = df[col].to_frame()
+        if col == "event_value" and att == "sum":
+            # Without any value, the sum is unknown, rather than 0
+            return aggregate(column, att, min_count=1)
         if col != "event_value" or weights is None:
             return aggregate(column, att)
         return aggregate(column.mul(weights, axis=0), "sum") / aggregate(

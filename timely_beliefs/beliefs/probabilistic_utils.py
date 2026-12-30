@@ -200,8 +200,8 @@ def probabilistic_nan_aggregate(
 
     # Interpret cumulative probabilities as a description of the complete cdf, and calculate univariate joint cdf
     if not relevant:
-        # Without any value, only the sum is known (like in pandas, it is 0)
-        cdf_p, cdf_v = [1.0], [0.0 if method == "sum" else np.nan]
+        # Without any value, the aggregate is unknown (also the sum)
+        cdf_p, cdf_v = [1.0], [np.nan]
     elif distribution is None:
         cdf_p, cdf_v = interpret_complete_cdf(cdf_p, cdf_v)
         cdf_p, cdf_v = multivariate_marginal_to_univariate_joint_cdf(

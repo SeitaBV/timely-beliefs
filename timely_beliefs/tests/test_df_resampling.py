@@ -866,15 +866,27 @@ def test_upsampling_does_not_fill_missing_values(method, resolution, keep_nan_va
 
 
 @pytest.mark.parametrize("n_values", [2, 4])
+@pytest.mark.parametrize("source_names", [["A"], ["A", "B"]])
 @pytest.mark.parametrize("method", ["mean", "sum", "max", "min", "first", "last"])
-def test_downsampling_only_missing_values(method, n_values):
-    """An hour without any value gets one belief per source, without a value (or a sum of 0, like in pandas)."""
-    df = quarter_hourly_beliefs(["A", "B"], ["2024-12-31"], values=[np.nan] * n_values)
+def test_downsampling_only_missing_values(method, source_names, n_values):
+    """An hour without any value gets one belief per source, without a value (so its sum is not 0)."""
+    df = quarter_hourly_beliefs(
+        source_names, ["2024-12-31"], values=[np.nan] * n_values
+    )
     df = df.resample_events(
         timedelta(hours=1), method=method, keep_only_most_recent_belief=True
     )
-    expected = 0 if method == "sum" else np.nan
-    assert list(df["event_value"]) == approx([expected] * 2, nan_ok=True)
+    assert len(df) == len(source_names)
+    assert df["event_value"].isna().all()
+
+
+@pytest.mark.parametrize("source_names", [["A"], ["A", "B"]])
+def test_sum_over_a_gap_is_not_zero(source_names):
+    """An hour without any beliefs gets no value."""
+    df = quarter_hourly_beliefs(source_names, ["2024-12-31"], values=[1] * 12)
+    hours = df.index.get_level_values("event_start").hour
+    df = df[hours != 11].resample_events(timedelta(hours=1), method="sum")
+    assert list(df["event_value"].dropna()) == [4, 4] * len(source_names)
 
 
 @pytest.mark.parametrize(
