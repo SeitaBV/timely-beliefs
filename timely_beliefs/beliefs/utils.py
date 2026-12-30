@@ -33,8 +33,13 @@ RESAMPLING_METHODS = get_args(ResamplingMethod)
 
 def select_most_recent_belief(
     df: "classes.BeliefsDataFrame",
+    keep_nan_events: bool = False,
 ) -> "classes.BeliefsDataFrame":
-    """Drop all but most recent (non-NaN) belief."""
+    """Drop all but most recent (non-NaN) belief.
+
+    :param keep_nan_events: If True, keep the most recent NaN belief about events for which a source has no other beliefs.
+                            By default, such events are dropped, if any event has several beliefs by the same source.
+    """
 
     if df.empty or df.lineage.unique_beliefs_per_event_per_source:
         return df
@@ -60,6 +65,9 @@ def select_most_recent_belief(
         .transform("any")
         .to_numpy()
     )
+    if keep_nan_events:
+        has_value = valid.groupby(level_codes(df.index, [event_level, "source"]))
+        keep = keep | ~has_value.transform("any").to_numpy()
     if not keep.all():
         df = df[keep]
         if df.empty:
