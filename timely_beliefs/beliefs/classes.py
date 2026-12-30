@@ -2333,6 +2333,21 @@ class BeliefsDataFrame(pd.DataFrame):
                 raise NotImplementedError("Please file a GitHub ticket.")
             return belief_utils.resample_instantaneous_events(df, event_resolution)
 
+        # Belief horizons are relative to when events end, which changes with their resolution, but belief times stay as they are
+        if "belief_horizon" in df.index.names:
+            return (
+                df.convert_index_from_belief_horizon_to_time()
+                .resample_events(
+                    event_resolution,
+                    distribution=distribution,
+                    keep_only_most_recent_belief=keep_only_most_recent_belief,
+                    keep_nan_values=keep_nan_values,
+                    boundary_policy=boundary_policy,
+                    method=method,
+                )
+                .convert_index_from_belief_time_to_horizon()
+            )
+
         # Events with calendar units start and end by the calendar of the sensor
         if isinstance(event_resolution, NominalDuration) and df._is_in_other_timezone():
             event_timezone = df._event_timing_index.tz
@@ -2356,10 +2371,6 @@ class BeliefsDataFrame(pd.DataFrame):
             return df
         downsampling = event_resolution > from_resolution
 
-        belief_timing_col = (
-            "belief_time" if "belief_time" in df.index.names else "belief_horizon"
-        )
-
         # fast track a common case where each event has only one deterministic belief by the same source, and:
         # - only the most recent belief is needed, or
         # - we are upsampling, or
@@ -2378,9 +2389,7 @@ class BeliefsDataFrame(pd.DataFrame):
                 column_functions = {
                     "event_value": method,
                     "source": "first",  # keep the only source
-                    belief_timing_col: (
-                        "max" if belief_timing_col == "belief_time" else "min"
-                    ),  # keep only most recent belief
+                    "belief_time": "max",  # keep only most recent belief
                     "cumulative_probability": "mean",  # we just have one point on each CDF
                 }
                 df = downsample_beliefs_data_frame(
@@ -2389,7 +2398,7 @@ class BeliefsDataFrame(pd.DataFrame):
             else:
                 # upsample
                 df = df.reset_index(
-                    level=[belief_timing_col, "source", "cumulative_probability"]
+                    level=["belief_time", "source", "cumulative_probability"]
                 )
                 df = belief_utils.upsample_beliefs_data_frame(
                     df=df,
@@ -2399,7 +2408,7 @@ class BeliefsDataFrame(pd.DataFrame):
                     method=method,
                 )
                 df = df.set_index(
-                    [belief_timing_col, "source", "cumulative_probability"], append=True
+                    ["belief_time", "source", "cumulative_probability"], append=True
                 )
                 if keep_only_most_recent_belief:
                     df = belief_utils.select_most_recent_belief(df)
@@ -2408,8 +2417,6 @@ class BeliefsDataFrame(pd.DataFrame):
         else:
             if method not in belief_utils.RESAMPLING_METHODS:
                 raise NotImplementedError("Please file a GitHub ticket.")
-            if belief_timing_col == "belief_horizon":
-                df = df.convert_index_from_belief_horizon_to_time()
             df = belief_utils.resample_event_start(
                 df,
                 output_resolution=event_resolution,
@@ -2425,9 +2432,6 @@ class BeliefsDataFrame(pd.DataFrame):
 
             # Put back lost metadata (because groupby statements still tend to lose it)
             df.sensor = self.sensor
-
-            if belief_timing_col == "belief_horizon":
-                df = df.convert_index_from_belief_time_to_horizon()
 
         return df
 

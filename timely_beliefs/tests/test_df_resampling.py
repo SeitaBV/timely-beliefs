@@ -422,6 +422,73 @@ def test_resample_with_belief_horizon(df_4323: BeliefsDataFrame):
     assert df.head(0).event_frequency == df_4323.event_frequency
 
 
+@pytest.mark.parametrize("keep_only_most_recent_belief", [False, True])
+@pytest.mark.parametrize("source_names", [["a"], ["a", "b"]])
+@pytest.mark.parametrize("belief_delay", [None, timedelta(minutes=5)])
+@pytest.mark.parametrize(
+    "from_resolution, to_resolution",
+    [
+        ("PT15M", "PT1H"),
+        ("PT15M", "PT5M"),
+        ("PT15M", "PT0M"),
+        ("P1D", "P1M"),
+        ("P1D", "PT12H"),
+    ],
+)
+def test_resampling_with_belief_horizons_keeps_belief_times(
+    from_resolution,
+    to_resolution,
+    belief_delay,
+    source_names,
+    keep_only_most_recent_belief,
+):
+    """Resampling gives the same beliefs, whether the frame is indexed by belief time or by belief horizon.
+
+    The beliefs are formed at one belief time, or else each at a given delay after its event ended.
+    """
+    sensor = Sensor("test", event_resolution=from_resolution, timezone="UTC")
+    resolution = pd.Timedelta(from_resolution)
+    sources = [BeliefSource(name) for name in source_names]
+    df = BeliefsDataFrame(
+        [
+            TimedBelief(
+                sensor,
+                source,
+                event_start=event_start,
+                belief_time=(
+                    pd.Timestamp("2024-12-01", tz="UTC")
+                    if belief_delay is None
+                    else event_start + resolution + belief_delay
+                ),
+                event_value=value,
+            )
+            for source in sources
+            for value, event_start in enumerate(
+                pd.date_range("2025-01-01", periods=4, freq=resolution, tz="UTC")
+            )
+        ]
+    )
+    kwargs = dict(keep_only_most_recent_belief=keep_only_most_recent_belief)
+    expected = df.resample_events(to_resolution, **kwargs)
+    if belief_delay is None:
+        assert set(expected.index.get_level_values("belief_time")) == {
+            pd.Timestamp("2024-12-01", tz="UTC")
+        }
+
+    result = df.convert_index_from_belief_time_to_horizon().resample_events(
+        to_resolution, **kwargs
+    )
+    assert "belief_horizon" in result.index.names
+    assert result.event_resolution == expected.event_resolution
+    assert result.sensor == sensor
+    result = result.convert_index_from_belief_horizon_to_time()
+    pd.testing.assert_frame_equal(
+        pd.DataFrame(result.reset_index()),
+        pd.DataFrame(expected.reset_index()),
+        check_dtype=False,
+    )
+
+
 def test_groupby_preserves_metadata(df_4323: BeliefsDataFrame):
     df = df_4323
     grouper = df.groupby("event_start")
