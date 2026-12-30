@@ -310,13 +310,11 @@ def multivariate_marginal_to_univariate_joint_cdf(  # noqa: C901
             smallest_marginal_point_distance = (
                 np.diff(values).min() if n_outcomes > 1 else 1
             )
-        elif dim > 1:
-            smallest_marginal_point_distance = (
-                np.diff(values, axis=1).min() if n_outcomes > 1 else 1
-            )
         else:
             smallest_marginal_point_distance = (
-                1  # With just 1 point, an arbitrary positive distance suffices (e.g. 1)
+                np.diff(values, axis=1).min()
+                if n_outcomes > 1
+                else 1  # With just 1 point, an arbitrary positive distance suffices (e.g. 1)
             )
         margin = smallest_marginal_point_distance / 2
 

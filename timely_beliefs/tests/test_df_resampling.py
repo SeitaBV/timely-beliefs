@@ -782,6 +782,19 @@ def test_resampling_methods_on_probabilistic_beliefs(method, expected):
         )
 
 
+@pytest.mark.parametrize("method", ["mean", "sum", "max", "min", "first", "last"])
+def test_resampling_one_event_keeps_close_values_apart(method):
+    """An event made up of one other event has the same chances, also of values that are close together."""
+    df = quarter_hourly_beliefs(["A", "B"], ["2024-12-31"], [0.5, 1], values=[1])
+    df["event_value"] /= 10
+    df = df.resample_events(timedelta(hours=1), method=method)
+    for _, belief in df.groupby(level="source"):
+        assert list(belief["event_value"]) == approx([0.1, 0.2])
+        assert list(belief.index.get_level_values("cumulative_probability")) == approx(
+            [0.5, 1]
+        )
+
+
 @pytest.mark.parametrize(
     "method, monthly, daily",
     [
