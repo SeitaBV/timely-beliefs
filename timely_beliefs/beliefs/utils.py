@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import warnings
 from datetime import datetime, timedelta
-from typing import Literal, Union
+from typing import Literal, Union, get_args
 
 import numpy as np
 import pandas as pd
@@ -20,12 +20,15 @@ from timely_beliefs.beliefs.probabilistic_utils import (
     calculate_crps,
     get_expected_belief,
     get_median_belief,
-    probabilistic_nan_mean,
+    probabilistic_nan_aggregate,
 )
 from timely_beliefs.nominal_duration import NominalDuration, format_iso_duration
 from timely_beliefs.sources import utils as source_utils
 
 TimedeltaLike = Union[timedelta, str, pd.Timedelta]
+# How to aggregate the values of events when downsampling (see BeliefsDataFrame.resample_events)
+ResamplingMethod = Literal["mean", "sum", "max", "min", "first", "last"]
+RESAMPLING_METHODS = get_args(ResamplingMethod)
 
 
 def select_most_recent_belief(
@@ -80,8 +83,12 @@ def upsample_event_start(
     output_resolution: timedelta,
     input_resolution: timedelta,
     fill_method: str | None = "ffill",
+    split: bool = False,
 ) -> "classes.BeliefsDataFrame":
-    """Upsample event_start (which must be the first index level) from input_resolution to output_resolution."""
+    """Upsample event_start (which must be the first index level) from input_resolution to output_resolution.
+
+    :param split: If True, split each event value evenly over its sub-events, rather than repeating it.
+    """
 
     # Check input
     if output_resolution > input_resolution:
@@ -103,7 +110,7 @@ def upsample_event_start(
 
     if isinstance(input_resolution, NominalDuration):
         # Repeat each row as often as needed to cover its event
-        positions, starts, _ = tb_utils.split_events(
+        positions, starts, shares = tb_utils.split_events(
             pd.DatetimeIndex(df.index.get_level_values("event_start")),
             input_resolution,
             output_resolution,
@@ -111,8 +118,10 @@ def upsample_event_start(
         )
         index = df.index[positions].to_frame()
         index["event_start"] = starts
-        df = df.iloc[positions]
+        df = df.iloc[positions].copy()
         df.index = pd.MultiIndex.from_frame(index)
+        if split:
+            df["event_value"] = df["event_value"] * shares
         return df if fill_method is None else df.ffill()
 
     # Compute upsampling factor
@@ -139,8 +148,9 @@ def upsample_event_start(
     # Reindex to expanded grid
     df_expanded = df.reindex(df.index.repeat(factor))
     df_expanded.index = new_index
+    if split:
+        df_expanded["event_value"] /= factor
 
-    # Todo: allow customisation for de-aggregating event values
     if fill_method is None:
         return df_expanded
     elif fill_method == "ffill":
@@ -362,6 +372,7 @@ def join_beliefs(
     output_resolution: timedelta,
     input_resolution: timedelta,
     distribution: str | None = None,
+    method: str = "mean",
 ) -> "classes.BeliefsDataFrame":
     """
     Determine the joint belief about the time-aggregated event.
@@ -385,8 +396,12 @@ def join_beliefs(
             )
 
         def join_bin(x: "classes.BeliefsDataFrame") -> "classes.BeliefsDataFrame":
-            joined = probabilistic_nan_mean(
-                x, output_resolution, input_resolution, distribution=distribution
+            joined = probabilistic_nan_aggregate(
+                x,
+                output_resolution,
+                input_resolution,
+                distribution=distribution,
+                method=method,
             )
             if to_nominal:
                 # Start the event with its calendar day or month, also if the data starts later
@@ -403,12 +418,7 @@ def join_beliefs(
                 "source",
             ],
             group_keys=False,
-        ).apply(
-            join_bin
-        )  # Todo: allow customisation for aggregating event values
-        # df = probabilistic_nan_mean(
-        #     df, output_resolution, input_resolution, distribution=distribution
-        # )  # Todo: allow customisation for aggregating event values
+        ).apply(join_bin)
     else:
         # Create new BeliefsDataFrame with upsampled event_start
         if output_resolution == timedelta(0):
@@ -425,7 +435,9 @@ def join_beliefs(
                 % (input_resolution, output_resolution)
             )
         else:
-            df = upsample_event_start(df, output_resolution, input_resolution)
+            df = upsample_event_start(
+                df, output_resolution, input_resolution, split=method == "sum"
+            )
     return df
 
 
@@ -495,6 +507,7 @@ def resample_event_start(
     input_resolution: timedelta,
     distribution: str | None = None,
     keep_only_most_recent_belief: bool = False,
+    method: str = "mean",
 ) -> "classes.BeliefsDataFrame":
     """For a unique source. Also assumes belief_time is one of the index levels."""
 
@@ -524,7 +537,11 @@ def resample_event_start(
 
     # For each unique belief time, determine the joint belief about the time-aggregated event
     df = join_beliefs(
-        df, output_resolution, input_resolution, distribution=distribution
+        df,
+        output_resolution,
+        input_resolution,
+        distribution=distribution,
+        method=method,
     )
 
     return df
@@ -1466,13 +1483,13 @@ def upsample_calendar_events(
     df: "classes.BeliefsDataFrame" | pd.DataFrame,
     event_resolution: timedelta | NominalDuration,
     keep_nan_values: bool,
-    method: Literal["mean", "sum"],
+    method: ResamplingMethod,
 ) -> "classes.BeliefsDataFrame":
     """Upsample events with calendar units, splitting up each event on its own, because they differ in duration.
 
     See upsample_beliefs_data_frame for the parameters.
     """
-    if method not in ("mean", "sum"):
+    if method not in RESAMPLING_METHODS:
         raise ValueError(f"Unsupported resampling method '{method}'.")
     levels = []
     if isinstance(df, classes.BeliefsDataFrame):
@@ -1501,7 +1518,7 @@ def upsample_beliefs_data_frame(
     event_resolution: timedelta,
     keep_nan_values: bool = False,
     boundary_policy: str = "first",
-    method: Literal["mean", "sum"] = "mean",
+    method: ResamplingMethod = "mean",
 ) -> "classes.BeliefsDataFrame":
     """Because simply doing df.resample().ffill() does not correctly resample the last event in the data frame.
 
@@ -1510,8 +1527,8 @@ def upsample_beliefs_data_frame(
     :param keep_nan_values:     If True, place back resampled NaN values. Drops NaN values by default.
     :param boundary_policy:     When upsampling to instantaneous events,
                                 take the 'max', 'min' or 'first' value at event boundaries.
-    :param method:              If 'mean', we upsample by forward filling.
-                                If 'sum', we upsample by splitting evenly.
+    :param method:              If 'sum', we upsample by splitting evenly.
+                                If 'mean', 'max', 'min', 'first' or 'last', we upsample by forward filling.
     """
     if df.empty:
         df.event_resolution = event_resolution
@@ -1583,17 +1600,13 @@ def upsample_beliefs_data_frame(
         levels_to_reset = [lvl for lvl in index_levels if lvl != "event_start"]
         df = df.reset_index(level=levels_to_reset)
     df = df.reindex(new_index)
-    if method == "mean":
-        df = df.ffill(
-            limit=math.ceil(resample_ratio) - 1 if resample_ratio > 1 else None,
-        )
-    elif method == "sum":
-        df = df.ffill(
-            limit=math.ceil(resample_ratio) - 1 if resample_ratio > 1 else None,
-        )
-        df["event_value"] /= resample_ratio
-    else:
+    if method not in RESAMPLING_METHODS:
         raise ValueError(f"Unsupported resampling method '{method}'.")
+    df = df.ffill(
+        limit=math.ceil(resample_ratio) - 1 if resample_ratio > 1 else None,
+    )
+    if method == "sum":
+        df["event_value"] /= resample_ratio
     df = df.dropna()
     if isinstance(df, classes.BeliefsDataFrame):
         df = df.set_index(levels_to_reset, append=True)

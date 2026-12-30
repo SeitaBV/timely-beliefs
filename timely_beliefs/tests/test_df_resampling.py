@@ -655,3 +655,176 @@ def test_upsample_to_instantaneous_keep_only_most_recent_belief():
     assert boundary_entry.index.get_level_values("belief_time")[0] == pd.Timestamp(
         belief_time_new
     )
+
+
+RESAMPLING_TEST_VALUES = [3, 1, np.nan, 4, 2, 8, 5, 7]
+
+
+def quarter_hourly_beliefs(
+    source_names: list[str],
+    belief_times: list[str],
+    cumulative_probabilities: list[float] | None = None,
+    values: list[float] = RESAMPLING_TEST_VALUES,
+) -> BeliefsDataFrame:
+    """The same quarter-hourly values for each source and belief time, going up by 1 with each cumulative probability."""
+    sensor = Sensor("test", event_resolution=timedelta(minutes=15))
+    return BeliefsDataFrame(
+        [
+            TimedBelief(
+                sensor,
+                source,
+                event_start=event_start,
+                belief_time=pd.Timestamp(belief_time, tz="UTC"),
+                cumulative_probability=cp,
+                event_value=value + i,
+            )
+            for source in map(BeliefSource, source_names)
+            for belief_time in belief_times
+            for i, cp in enumerate(cumulative_probabilities or [0.5])
+            for event_start, value in zip(
+                pd.date_range(
+                    "2025-01-01 10:00", periods=len(values), freq="15min", tz="UTC"
+                ),
+                values,
+            )
+        ]
+    )
+
+
+@pytest.mark.parametrize("by_horizon", [False, True])
+@pytest.mark.parametrize(
+    "source_names, belief_times",
+    [
+        (["A"], ["2024-12-31"]),
+        (["A", "B"], ["2024-12-31"]),
+        (["A"], ["2024-12-30", "2024-12-31"]),
+    ],
+    ids=["one belief per event", "two sources", "two belief times"],
+)
+@pytest.mark.parametrize(
+    "method, downsampled, upsampled",
+    [
+        ("mean", [8 / 3, 22 / 4], [3, 3, 3, 1, 1, 1]),
+        ("sum", [8, 22], [1, 1, 1, 1 / 3, 1 / 3, 1 / 3]),
+        ("max", [4, 8], [3, 3, 3, 1, 1, 1]),
+        ("min", [1, 2], [3, 3, 3, 1, 1, 1]),
+        ("first", [3, 2], [3, 3, 3, 1, 1, 1]),
+        ("last", [4, 7], [3, 3, 3, 1, 1, 1]),
+    ],
+)
+def test_resampling_methods(
+    method, downsampled, upsampled, source_names, belief_times, by_horizon
+):
+    """Each method gives the same values, however many sources and belief times there are, and ignores missing values."""
+    df = quarter_hourly_beliefs(source_names, belief_times)
+    if by_horizon:
+        df = df.convert_index_from_belief_time_to_horizon()
+    for resolution, expected in (
+        (timedelta(hours=1), downsampled),
+        (timedelta(minutes=5), upsampled),
+    ):
+        resampled = df.resample_events(
+            resolution, method=method, keep_only_most_recent_belief=False
+        )
+        assert resampled.event_resolution == resolution
+        assert resampled.index.names == df.index.names
+        if by_horizon:
+            if len(belief_times) == 1 and len(source_names) == 1:
+                # Each event has its own horizon, so there is one belief per event
+                assert list(resampled["event_value"])[: len(expected)] == approx(
+                    expected
+                )
+                continue
+            resampled = resampled.convert_index_from_belief_horizon_to_time()
+        beliefs = resampled.groupby(level=["source", "belief_time"])
+        assert len(beliefs) == len(source_names) * len(belief_times)
+        for _, belief in beliefs:
+            assert list(belief["event_value"])[: len(expected)] == approx(expected)
+
+
+@pytest.mark.parametrize("source_names", [["A"], ["A", "B"]])
+@pytest.mark.parametrize(
+    "method, expected",
+    [("mean", 2), ("sum", 4), ("max", 3), ("min", 1), ("first", 3), ("last", 1)],
+)
+def test_resampling_methods_ignore_missing_values_at_the_edges(
+    method, expected, source_names
+):
+    """The first and last values of an hour are those of the first and last quarter-hours that have one."""
+    df = quarter_hourly_beliefs(
+        source_names, ["2024-12-31"], values=[np.nan, 3, 1, np.nan]
+    )
+    df = df.resample_events(
+        timedelta(hours=1), method=method, keep_only_most_recent_belief=True
+    )
+    assert list(df["event_value"]) == [expected] * len(source_names)
+
+
+@pytest.mark.parametrize(
+    "method, expected",
+    [
+        ("mean", {1: 0.25, 1.5: 0.5, 2: 0.25}),
+        ("sum", {2: 0.25, 3: 0.5, 4: 0.25}),
+        ("max", {1: 0.25, 2: 0.75}),
+        ("min", {1: 0.75, 2: 0.25}),
+        ("first", {1: 0.5, 2: 0.5}),
+        ("last", {1: 0.5, 2: 0.5}),
+    ],
+)
+def test_resampling_methods_on_probabilistic_beliefs(method, expected):
+    """Two events, each with equal chances of 1 and 2, make up one event with the chances of each outcome."""
+    df = quarter_hourly_beliefs(["A", "B"], ["2024-12-31"], [0.5, 1], values=[1, 1])
+    df = df.resample_events(timedelta(minutes=30), method=method)
+    for _, belief in df.groupby(level="source"):
+        assert list(belief["event_value"]) == approx(list(expected.keys()))
+        assert list(belief.index.get_level_values("cumulative_probability")) == approx(
+            np.cumsum(list(expected.values()))
+        )
+
+
+@pytest.mark.parametrize(
+    "method, monthly, daily",
+    [
+        ("sum", 31 * 2, 2 / 31),
+        ("max", 2, 2),
+        ("first", 2, 2),
+    ],
+)
+def test_resampling_methods_with_calendar_units(method, monthly, daily):
+    """Calendar months are split and aggregated by their own number of days, also for several sources."""
+
+    def beliefs(resolution: str, starts: pd.DatetimeIndex) -> BeliefsDataFrame:
+        sensor = Sensor(
+            "test", event_resolution=resolution, timezone="Europe/Amsterdam"
+        )
+        return BeliefsDataFrame(
+            [
+                TimedBelief(
+                    sensor,
+                    source,
+                    event_start=start,
+                    belief_time=pd.Timestamp("2024-12-31", tz="UTC"),
+                    event_value=2,
+                )
+                for source in map(BeliefSource, ("A", "B"))
+                for start in starts
+            ]
+        )
+
+    days = pd.date_range("2025-03-01", periods=31, freq="D", tz="Europe/Amsterdam")
+    per_month = beliefs("P1D", days).resample_events("P1M", method=method)
+    assert list(per_month["event_value"]) == approx([monthly] * 2)
+    per_day = beliefs("P1M", days[:1]).resample_events("P1D", method=method)
+    assert list(per_day["event_value"]) == approx([daily] * 31 * 2)
+
+
+def test_resampling_with_an_unknown_method():
+    """A method that is not supported is refused."""
+    with pytest.raises(NotImplementedError):
+        quarter_hourly_beliefs(["A", "B"], ["2024-12-31"]).resample_events(
+            timedelta(hours=1), method="median"
+        )
+    with pytest.raises(ValueError, match="Unsupported resampling method 'median'"):
+        quarter_hourly_beliefs(["A"], ["2024-12-31"]).resample_events(
+            timedelta(minutes=5), method="median"
+        )
