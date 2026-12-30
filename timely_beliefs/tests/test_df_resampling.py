@@ -15,10 +15,16 @@ from timely_beliefs import (
     Sensor,
     TimedBelief,
 )
+from timely_beliefs.beliefs import utils as belief_utils
 from timely_beliefs.beliefs.classes import downsample_beliefs_data_frame
+from timely_beliefs.beliefs.probabilistic_utils import probabilistic_nan_aggregate
 from timely_beliefs.beliefs.utils import resample_instantaneous_events
 from timely_beliefs.examples.beliefs_data_frames import sixteen_probabilistic_beliefs
-from timely_beliefs.utils import replace_multi_index_level
+from timely_beliefs.utils import (
+    parse_resolution,
+    replace_multi_index_level,
+    resolution_to_bins,
+)
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -1030,3 +1036,117 @@ def test_resampling_with_an_unknown_method():
         quarter_hourly_beliefs(["A"], ["2024-12-31"]).resample_events(
             timedelta(minutes=5), method="median"
         )
+
+
+@pytest.mark.parametrize("method", ["mean", "sum", "max", "min", "first", "last"])
+@pytest.mark.parametrize(
+    "from_resolution, freq, to_resolution",
+    [("PT15M", "15min", "PT1H"), ("P1M", "MS", "P3M")],
+)
+def test_downsampling_single_values_agrees_with_joining_distributions(
+    monkeypatch, from_resolution, freq, to_resolution, method
+):
+    """Beliefs that are single values are aggregated without joining distributions, with the same result."""
+    sensor = Sensor("test", event_resolution=from_resolution)
+    # The data starts halfway the first new event, and its last new event only has missing values
+    starts = pd.date_range(
+        "2025-02-01 00:30" if freq == "15min" else "2025-02-01",
+        periods=8,
+        freq=freq,
+        tz="UTC",
+    )
+    df = BeliefsDataFrame(
+        [
+            TimedBelief(
+                sensor,
+                source,
+                event_start=event_start,
+                belief_time=pd.Timestamp("2024-12-31", tz="UTC"),
+                event_value=value * factor,
+            )
+            for source, factor in ((BeliefSource("A"), 1), (BeliefSource("B"), 10))
+            for event_start, value in zip(
+                starts, [3, 1, np.nan, 4, 2, 8] + 2 * [np.nan]
+            )
+        ]
+    )
+    bins = pd.Grouper(freq=resolution_to_bins(parse_resolution(to_resolution)), level=0)
+    expected = df.groupby([bins, "source"], group_keys=False).apply(
+        lambda x: probabilistic_nan_aggregate(
+            x, parse_resolution(to_resolution), df.event_resolution, method=method
+        )
+    )
+
+    def fail(*args, **kwargs):
+        raise AssertionError("There are no distributions to join.")
+
+    monkeypatch.setattr(belief_utils, "probabilistic_nan_aggregate", fail)
+    result = df.resample_events(
+        to_resolution, method=method, keep_only_most_recent_belief=True
+    )
+    assert list(result["event_value"]) == approx(
+        list(expected["event_value"]), nan_ok=True
+    )
+    for level in ("belief_time", "source", "cumulative_probability"):
+        assert list(result.index.get_level_values(level)) == list(
+            expected.index.get_level_values(level)
+        )
+    if freq == "15min":
+        # Calendar events start with the calendar instead of with the data
+        assert list(result.index.get_level_values("event_start")) == list(
+            expected.index.get_level_values("event_start")
+        )
+
+
+@pytest.mark.parametrize("n_belief_times", [1, 2])
+def test_upsampling_does_not_repeat_beliefs(n_belief_times):
+    """Each belief is repeated for its own sub-events only, and keeps its own belief time.
+
+    It is not repeated at the belief times of other events,
+    which would make the number of beliefs grow with the square of the number of events.
+    """
+    sensor = Sensor("test", event_resolution=timedelta(minutes=15))
+    df = BeliefsDataFrame(
+        [
+            TimedBelief(
+                sensor,
+                source,
+                event_start=event_start,
+                belief_time=event_start + timedelta(minutes=15 + s, hours=b),
+                event_value=100 * s + 10 * e + b,
+            )
+            for s, source in enumerate(map(BeliefSource, ["A", "B"]))
+            for e, event_start in enumerate(
+                pd.date_range("2025-01-01", periods=4, freq="15min", tz="UTC")
+            )
+            for b in range(n_belief_times)
+        ]
+    )
+    result = df.resample_events(timedelta(minutes=5))
+    assert len(result) == 3 * len(df)
+    index = result.index.to_frame(index=False)
+    index["event_start"] = index["event_start"].dt.floor("15min")
+    assert list(result["event_value"]) == [
+        df["event_value"][tuple(belief)] for belief in index.itertuples(index=False)
+    ]
+
+
+@pytest.mark.parametrize("method", ["mean", "first", "last"])
+def test_downsampling_does_not_depend_on_the_order_of_rows(method):
+    """Beliefs are aggregated in order of event start, also if the frame is not sorted."""
+    df = quarter_hourly_beliefs(["A", "B"], ["2024-12-31"], values=[3, 1, 4, 2])
+    expected = df.resample_events(timedelta(hours=1), method=method)
+    result = df.iloc[::-1].resample_events(timedelta(hours=1), method=method)
+    pd.testing.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("keep_nan_values", [False, True])
+def test_upsampling_beliefs_that_became_unknown(keep_nan_values):
+    """A missing value that is newer than a known value only shows up if we ask for missing values."""
+    df = quarter_hourly_beliefs(
+        ["A", "B"], ["2024-12-30", "2024-12-31"], values=[3, 1]
+    ).sort_index()
+    df.iloc[2, 0] = np.nan  # the newer belief of A about the first event
+    result = df.resample_events(timedelta(minutes=5), keep_nan_values=keep_nan_values)
+    assert len(result) == 3 * (len(df) if keep_nan_values else len(df) - 1)
+    assert result["event_value"].isna().sum() == (3 if keep_nan_values else 0)

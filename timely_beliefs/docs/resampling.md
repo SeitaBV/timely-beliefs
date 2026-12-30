@@ -2,7 +2,8 @@
 
 BeliefsDataFrames come with a custom resample method `.resample_events()` to infer new beliefs about underlying events over time (upsampling) or aggregated events over time (downsampling).
 
-Resampling a BeliefsDataFrame can be an expensive operation, especially when the frame contains beliefs from multiple sources and/or probabilistic beliefs.
+Resampling a BeliefsDataFrame can be an expensive operation, especially when the frame contains probabilistic beliefs.
+When downsampling, so can having many different belief times, unless you pass `keep_only_most_recent_belief=True`.
 
 ## Table of contents
 
@@ -10,6 +11,9 @@ Resampling a BeliefsDataFrame can be an expensive operation, especially when the
 1. [Downsampling](#downsampling)
 
 ## Upsampling
+
+Each belief is repeated for its own sub-events, and keeps its own belief time.
+Missing values are left out, unless you pass `keep_nan_values=True`.
 
 Upsample to events with a resolution of 5 minutes:
 

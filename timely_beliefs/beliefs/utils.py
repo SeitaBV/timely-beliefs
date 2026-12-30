@@ -375,6 +375,75 @@ def beliefs_wide_to_long(
     return df_long
 
 
+def downsample_deterministic_beliefs(
+    df: "classes.BeliefsDataFrame",
+    output_resolution: timedelta | NominalDuration,
+    input_resolution: timedelta | NominalDuration,
+    method: str = "mean",
+) -> "classes.BeliefsDataFrame":
+    """Aggregate the values of sequential events per belief time and source, given that each belief is a single value.
+
+    This gives the same result as computing a joint probability distribution for each new event
+    (see probabilistic_nan_aggregate), but handles all new events at once.
+    Accordingly, the one outcome of each new event has a cumulative probability of 1.
+    """
+    source_codes, _ = pd.factorize(df.index.get_level_values("source").to_numpy())
+    beliefs = pd.DataFrame(
+        {
+            "event_start": df.index.get_level_values("event_start"),
+            "belief_time": df.index.get_level_values("belief_time"),
+            "source": source_codes,
+            "value": df["event_value"].to_numpy(dtype=float),
+            "row": np.arange(len(df)),
+        }
+    ).sort_values("event_start", kind="stable")
+
+    weights = None
+    if method == "mean":
+        weights = tb_utils.get_mean_weights(
+            pd.DatetimeIndex(beliefs["event_start"]), input_resolution
+        )
+    if weights is not None:
+        beliefs["value"] *= weights
+        beliefs["weight"] = np.where(beliefs["value"].isna(), np.nan, weights)
+
+    bins = beliefs.groupby(
+        [
+            pd.Grouper(
+                key="event_start", freq=tb_utils.resolution_to_bins(output_resolution)
+            ),
+            "belief_time",
+            "source",
+        ]
+    )
+    if weights is not None:
+        values = bins["value"].sum(min_count=1) / bins["weight"].sum(min_count=1)
+    elif method == "sum":
+        # Without any value, the sum is unknown, rather than 0
+        values = bins["value"].sum(min_count=1)
+    else:
+        values = getattr(bins["value"], method)()
+
+    # The first belief in each bin represents the bin
+    joined = df.iloc[bins["row"].first().to_numpy()].copy()
+    if isinstance(output_resolution, NominalDuration):
+        # Start the event with its calendar day or month, also if the data starts later
+        event_starts = values.index.get_level_values("event_start")
+    else:
+        event_starts = joined.index.get_level_values("event_start")
+    joined.index = pd.MultiIndex.from_arrays(
+        [
+            event_starts,
+            joined.index.get_level_values("belief_time"),
+            joined.index.get_level_values("source"),
+            np.ones(len(joined)),
+        ],
+        names=["event_start", "belief_time", "source", "cumulative_probability"],
+    )
+    joined["event_value"] = values.to_numpy()
+    return joined
+
+
 def join_beliefs(
     df: "classes.BeliefsDataFrame",
     output_resolution: timedelta,
@@ -401,6 +470,20 @@ def join_beliefs(
             raise NotImplementedError(
                 "Cannot downsample from resolution %s to %s."
                 % (input_resolution, output_resolution)
+            )
+
+        beliefs = [
+            df.index.get_level_values(level)
+            for level in ("event_start", "belief_time", "source")
+        ]
+        if (
+            distribution is None
+            and list(df.columns) == ["event_value"]
+            and not pd.MultiIndex.from_arrays(beliefs).has_duplicates
+        ):
+            # Each belief is a single value, so there are no distributions to join
+            return downsample_deterministic_beliefs(
+                df, output_resolution, input_resolution, method=method
             )
 
         def join_bin(x: "classes.BeliefsDataFrame") -> "classes.BeliefsDataFrame":
@@ -534,9 +617,10 @@ def resample_event_start(
         df = tb_utils.replace_multi_index_level(
             df, "belief_time", pd.Index([unique_belief_times[-1]] * len(df))
         )
-    else:
+    elif output_resolution > input_resolution:
         # slower
         # Propagate beliefs so that each event has the same set of unique belief times
+        # (when upsampling, each belief is about a single event already, so it keeps its own belief time)
         df = align_belief_times(df, unique_belief_times)
 
     # Resample to make sure the df slice contains events with the same frequency as the input_resolution
