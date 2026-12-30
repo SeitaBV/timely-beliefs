@@ -76,3 +76,22 @@ Downsample to events with a resolution of 2 hours:
 
 Notice the time-aggregation of probabilistic beliefs about the two events between 10 AM and noon.
 Three possible outcomes for both events led to nine possible worlds, because downsampling assumes by default that the values indicate discrete possible outcomes.
+
+## Resampling methods
+
+By default, downsampling takes the mean, which suits values such as power and prices.
+Use `method` to aggregate in another way, for example for the energy used in each event:
+
+    >>> df.resample_events(timedelta(hours=2), method="sum")
+
+| `method` | Downsampling | Upsampling | For example |
+|---|---|---|---|
+| `"mean"` (default) | mean | repeats each value | power, prices |
+| `"sum"` | sum | splits each value evenly | energy |
+| `"max"`, `"min"` | highest or lowest value | repeats each value | limits |
+| `"first"`, `"last"` | first or last value | repeats each value | readings taken at the start or end of each event |
+
+Missing values are ignored, so `"first"` takes the first value there is.
+Probabilistic beliefs are combined in the same way as for the mean, assuming the events are independent.
+With more than 3 events in one, the probabilities are estimated from random draws, except for `"first"` and `"last"`, which are exact.
+Instantaneous sensors only support the default, which keeps the values at the start of each resampled event.

@@ -489,11 +489,8 @@ def test_mean_over_months_ignores_nan_values(n_belief_times):
 def test_sum_over_months_is_not_weighed(n_belief_times):
     month = NominalDuration.from_isoformat("P1M")
     df = daily_beliefs("2025-01-01", "2025-04-01", n_belief_times, month, "MS")
-    if n_belief_times == 1:
-        assert df.resample_events("P3M", method="sum")["event_value"].tolist() == [6]
-    else:
-        with pytest.raises(NotImplementedError):
-            df.resample_events("P3M", method="sum")
+    result = df.resample_events("P3M", method="sum")["event_value"].tolist()
+    assert result == [6] * n_belief_times
 
 
 def test_weighted_nan_mean():

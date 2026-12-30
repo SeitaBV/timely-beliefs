@@ -9,7 +9,7 @@ import types
 from datetime import datetime, timedelta
 from functools import partial
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Callable, Literal, Type, Union
+from typing import TYPE_CHECKING, Any, Callable, Type, Union
 
 from packaging import version
 
@@ -2252,7 +2252,7 @@ class BeliefsDataFrame(pd.DataFrame):
         keep_only_most_recent_belief: bool = False,
         keep_nan_values: bool = False,
         boundary_policy: str = "first",
-        method: Literal["mean", "sum"] = "mean",
+        method: belief_utils.ResamplingMethod = "mean",
     ) -> "BeliefsDataFrame":
         """Aggregate over multiple events (downsample) or split events into multiple sub-events (upsample).
 
@@ -2262,11 +2262,11 @@ class BeliefsDataFrame(pd.DataFrame):
           todo: this distinction was introduced in timely-beliefs==1.15.0 and still needs to be incorporated in code
         - upsampling or downsampling
           note: this function supports both
-        - different resampling methods, e.g. 'mean' and 'sum' ('interpolate' or 'first' may be implemented later)
+        - different resampling methods: 'mean', 'sum', 'max', 'min', 'first' and 'last' ('interpolate' may be implemented later)
           note: - the names of the resampling methods are relevant to downsampling
                 - corresponding methods are picked for upsampling:
-                  - 'ffill' (upsampling) for 'mean' (downsampling)
                   - equal split (upsampling) for 'sum' (downsampling)
+                  - 'ffill' (upsampling) for all others
           todo: allow to derive a default from a sensor attribute
         - different event resolutions (e.g. instantaneous recordings vs. hourly averages)
           note: this function only supports few less complex cases of resampling instantaneous sensors
@@ -2308,6 +2308,14 @@ class BeliefsDataFrame(pd.DataFrame):
         :param keep_nan_values: If True, place back resampled NaN values. Drops NaN values by default.
         :param boundary_policy: When upsampling to instantaneous events,
                                 take the 'max', 'min' or 'first' value at event boundaries.
+        :param method: How to aggregate event values when downsampling:
+                       'mean' (e.g. for power or prices), 'sum' (e.g. for energy),
+                       'max' or 'min' (e.g. for limits),
+                       or 'first' or 'last' (e.g. for readings taken at the start or end of each event).
+                       NaN values are ignored, so 'first' takes the first value there is.
+                       When upsampling, 'sum' splits each value evenly, and all others repeat it.
+                       For instantaneous sensors, only the default is supported,
+                       which keeps the values at the start of each resampled event.
         """
         event_resolution = tb_utils.parse_resolution(event_resolution)
         if event_resolution == self.event_resolution:
@@ -2398,7 +2406,7 @@ class BeliefsDataFrame(pd.DataFrame):
 
         # slow track in case each event has more than 1 belief or probabilistic beliefs
         else:
-            if method != "mean":
+            if method not in belief_utils.RESAMPLING_METHODS:
                 raise NotImplementedError("Please file a GitHub ticket.")
             if belief_timing_col == "belief_horizon":
                 df = df.convert_index_from_belief_horizon_to_time()
@@ -2408,6 +2416,8 @@ class BeliefsDataFrame(pd.DataFrame):
                 input_resolution=from_resolution,
                 distribution=distribution,
                 keep_only_most_recent_belief=keep_only_most_recent_belief,
+                method=method,
+                keep_nan_values=keep_nan_values,
             ).sort_index()
 
             # Update metadata with new resolution
@@ -3072,14 +3082,17 @@ def downsample_beliefs_data_frame(
     is_nominal = isinstance(event_resolution, NominalDuration)
     origin = {} if is_nominal else {"origin": "start"}
 
-    def aggregate(column: pd.DataFrame, att: str) -> pd.DataFrame:
+    def aggregate(column: pd.DataFrame, att: str, **kwargs) -> pd.DataFrame:
         resampler = column.resample(
             tb_utils.resolution_to_bins(event_resolution), **origin
         )
-        return getattr(resampler, att)()
+        return getattr(resampler, att)(**kwargs)
 
     def aggregate_column(col: str, att: str) -> pd.DataFrame:
         column = df[col].to_frame()
+        if col == "event_value" and att == "sum":
+            # Without any value, the sum is unknown, rather than 0
+            return aggregate(column, att, min_count=1)
         if col != "event_value" or weights is None:
             return aggregate(column, att)
         return aggregate(column.mul(weights, axis=0), "sum") / aggregate(

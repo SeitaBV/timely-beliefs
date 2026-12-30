@@ -117,15 +117,56 @@ def weighted_nan_mean(
         return np.nansum(values * weights, axis=axis) / np.sum(weights, axis=axis)
 
 
-def probabilistic_nan_mean(
+def nan_first(values: np.ndarray, axis: int = -1) -> np.ndarray:
+    """Get the first value along the given axis that is not nan (or nan, if there is none)."""
+    values = np.asarray(values, dtype=float)
+    positions = np.expand_dims((~np.isnan(values)).argmax(axis=axis), axis)
+    return np.take_along_axis(values, positions, axis=axis).squeeze(axis)
+
+
+def nan_last(values: np.ndarray, axis: int = -1) -> np.ndarray:
+    """Get the last value along the given axis that is not nan (or nan, if there is none)."""
+    return nan_first(np.flip(np.asarray(values, dtype=float), axis=axis), axis=axis)
+
+
+# Functions to aggregate the values of sequential events, for each resampling method, ignoring nan values
+AGGREGATION_FUNCTIONS: dict[str, Callable[..., np.ndarray]] = {
+    "mean": np.nanmean,
+    "sum": np.nansum,
+    "max": np.nanmax,
+    "min": np.nanmin,
+    "first": nan_first,
+    "last": nan_last,
+}
+
+
+def select_relevant_events(event_values: list[np.ndarray], method: str) -> list[int]:
+    """Get the positions of the sequential events that determine their aggregate, given the possible values of each.
+
+    Events without any value are left out.
+    For 'first' and 'last', so are the events that come after (or before) one that certainly has a value.
+    """
+    positions = [i for i, v in enumerate(event_values) if not np.isnan(v).all()]
+    if method in ("first", "last"):
+        step = 1 if method == "first" else -1
+        for n, i in enumerate(positions[::step], start=1):
+            if not np.isnan(event_values[i]).any():
+                return sorted(positions[::step][:n])
+    return positions
+
+
+def probabilistic_nan_aggregate(
     df: "classes.BeliefsDataFrame",
     output_resolution,
     input_resolution,
     distribution: str | None = None,
+    method: str = "mean",
 ) -> "classes.BeliefsDataFrame":
-    """Calculate the mean value while ignoring nan values.
+    """Aggregate the values of sequential events while ignoring nan values.
 
-    Calendar months are weighed by their number of days.
+    When calculating the mean, calendar months are weighed by their number of days.
+
+    :param method: 'mean', 'sum', 'max', 'min', 'first' or 'last' (in order of event start).
     """
 
     if output_resolution < input_resolution:
@@ -135,13 +176,7 @@ def probabilistic_nan_mean(
         )
 
     # Extract the probabilistic values that will serve as marginal distributions
-    event_starts = df.groupby("event_start", group_keys=False).groups.keys()
-    weights = tb_utils.get_mean_weights(
-        pd.DatetimeIndex(event_starts), input_resolution
-    )
-    agg_function = (
-        np.nanmean if weights is None else partial(weighted_nan_mean, weights=weights)
-    )
+    event_starts = sorted(df.groupby("event_start", group_keys=False).groups.keys())
     cdf_v = []
     cdf_p = []
     for event_start in event_starts:
@@ -149,8 +184,25 @@ def probabilistic_nan_mean(
         cdf_v.append(vp.values.flatten())
         cdf_p.append(vp.index.get_level_values("cumulative_probability").values)
 
+    # Leave out the events that make no difference, because probabilities are only exact for a few events
+    relevant = select_relevant_events(cdf_v, method)
+    event_starts = [event_starts[i] for i in relevant]
+    cdf_v = [cdf_v[i] for i in relevant]
+    cdf_p = [cdf_p[i] for i in relevant]
+
+    agg_function = AGGREGATION_FUNCTIONS[method]
+    if method == "mean" and relevant:
+        weights = tb_utils.get_mean_weights(
+            pd.DatetimeIndex(event_starts), input_resolution
+        )
+        if weights is not None:
+            agg_function = partial(weighted_nan_mean, weights=weights)
+
     # Interpret cumulative probabilities as a description of the complete cdf, and calculate univariate joint cdf
-    if distribution is None:
+    if not relevant:
+        # Without any value, the aggregate is unknown (also the sum)
+        cdf_p, cdf_v = [1.0], [np.nan]
+    elif distribution is None:
         cdf_p, cdf_v = interpret_complete_cdf(cdf_p, cdf_v)
         cdf_p, cdf_v = multivariate_marginal_to_univariate_joint_cdf(
             cdf_p, cdf_v, agg_function=agg_function
@@ -283,13 +335,11 @@ def multivariate_marginal_to_univariate_joint_cdf(  # noqa: C901
             smallest_marginal_point_distance = (
                 np.diff(values).min() if n_outcomes > 1 else 1
             )
-        elif dim > 1:
-            smallest_marginal_point_distance = (
-                np.diff(values, axis=1).min() if n_outcomes > 1 else 1
-            )
         else:
             smallest_marginal_point_distance = (
-                1  # With just 1 point, an arbitrary positive distance suffices (e.g. 1)
+                np.diff(values, axis=1).min()
+                if n_outcomes > 1
+                else 1  # With just 1 point, an arbitrary positive distance suffices (e.g. 1)
             )
         margin = smallest_marginal_point_distance / 2
 
