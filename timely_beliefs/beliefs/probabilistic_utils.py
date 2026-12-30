@@ -140,6 +140,21 @@ AGGREGATION_FUNCTIONS: dict[str, Callable[..., np.ndarray]] = {
 }
 
 
+def select_relevant_events(event_values: list[np.ndarray], method: str) -> list[int]:
+    """Get the positions of the sequential events that determine their aggregate, given the possible values of each.
+
+    Events without any value are left out.
+    For 'first' and 'last', so are the events that come after (or before) one that certainly has a value.
+    """
+    positions = [i for i, v in enumerate(event_values) if not np.isnan(v).all()]
+    if method in ("first", "last"):
+        step = 1 if method == "first" else -1
+        for n, i in enumerate(positions[::step], start=1):
+            if not np.isnan(event_values[i]).any():
+                return sorted(positions[::step][:n])
+    return positions
+
+
 def probabilistic_nan_aggregate(
     df: "classes.BeliefsDataFrame",
     output_resolution,
@@ -162,13 +177,6 @@ def probabilistic_nan_aggregate(
 
     # Extract the probabilistic values that will serve as marginal distributions
     event_starts = sorted(df.groupby("event_start", group_keys=False).groups.keys())
-    agg_function = AGGREGATION_FUNCTIONS[method]
-    if method == "mean":
-        weights = tb_utils.get_mean_weights(
-            pd.DatetimeIndex(event_starts), input_resolution
-        )
-        if weights is not None:
-            agg_function = partial(weighted_nan_mean, weights=weights)
     cdf_v = []
     cdf_p = []
     for event_start in event_starts:
@@ -176,8 +184,25 @@ def probabilistic_nan_aggregate(
         cdf_v.append(vp.values.flatten())
         cdf_p.append(vp.index.get_level_values("cumulative_probability").values)
 
+    # Leave out the events that make no difference, because probabilities are only exact for a few events
+    relevant = select_relevant_events(cdf_v, method)
+    event_starts = [event_starts[i] for i in relevant]
+    cdf_v = [cdf_v[i] for i in relevant]
+    cdf_p = [cdf_p[i] for i in relevant]
+
+    agg_function = AGGREGATION_FUNCTIONS[method]
+    if method == "mean" and relevant:
+        weights = tb_utils.get_mean_weights(
+            pd.DatetimeIndex(event_starts), input_resolution
+        )
+        if weights is not None:
+            agg_function = partial(weighted_nan_mean, weights=weights)
+
     # Interpret cumulative probabilities as a description of the complete cdf, and calculate univariate joint cdf
-    if distribution is None:
+    if not relevant:
+        # Without any value, only the sum is known (like in pandas, it is 0)
+        cdf_p, cdf_v = [1.0], [0.0 if method == "sum" else np.nan]
+    elif distribution is None:
         cdf_p, cdf_v = interpret_complete_cdf(cdf_p, cdf_v)
         cdf_p, cdf_v = multivariate_marginal_to_univariate_joint_cdf(
             cdf_p, cdf_v, agg_function=agg_function

@@ -122,7 +122,7 @@ def upsample_event_start(
         df.index = pd.MultiIndex.from_frame(index)
         if split:
             df["event_value"] = df["event_value"] * shares
-        return df if fill_method is None else df.ffill()
+        return df
 
     # Compute upsampling factor
     factor = int(input_resolution / output_resolution)
@@ -154,8 +154,8 @@ def upsample_event_start(
     if fill_method is None:
         return df_expanded
     elif fill_method == "ffill":
-        # ffill (formerly 'pad') is the reverse of mean downsampling
-        return df_expanded.ffill()
+        # Each row is already repeated, so filling NaN values would copy another event, source or belief time
+        return df_expanded
     else:
         raise NotImplementedError(f"Unknown fill method: {fill_method}")
 
@@ -508,8 +508,12 @@ def resample_event_start(
     distribution: str | None = None,
     keep_only_most_recent_belief: bool = False,
     method: str = "mean",
+    keep_nan_values: bool = False,
 ) -> "classes.BeliefsDataFrame":
-    """For a unique source. Also assumes belief_time is one of the index levels."""
+    """For a unique source. Also assumes belief_time is one of the index levels.
+
+    :param keep_nan_values: If False, drop NaN values when upsampling.
+    """
 
     if input_resolution == output_resolution:
         return df
@@ -543,6 +547,8 @@ def resample_event_start(
         distribution=distribution,
         method=method,
     )
+    if output_resolution < input_resolution and not keep_nan_values:
+        df = df.dropna()
 
     return df
 

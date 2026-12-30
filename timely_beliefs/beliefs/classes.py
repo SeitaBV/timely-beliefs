@@ -2417,6 +2417,7 @@ class BeliefsDataFrame(pd.DataFrame):
                 distribution=distribution,
                 keep_only_most_recent_belief=keep_only_most_recent_belief,
                 method=method,
+                keep_nan_values=keep_nan_values,
             ).sort_index()
 
             # Update metadata with new resolution

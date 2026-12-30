@@ -93,4 +93,5 @@ Use `method` to aggregate in another way, for example for the energy used in eac
 
 Missing values are ignored, so `"first"` takes the first value there is.
 Probabilistic beliefs are combined in the same way as for the mean, assuming the events are independent.
+With more than 3 events in one, the probabilities are estimated from random draws, except for `"first"` and `"last"`, which are exact.
 Instantaneous sensors only support the default, which keeps the values at the start of each resampled event.

@@ -796,6 +796,88 @@ def test_resampling_one_event_keeps_close_values_apart(method):
 
 
 @pytest.mark.parametrize(
+    "method, expected",
+    [("first", [10, 11]), ("last", [40, 41])],
+)
+@pytest.mark.parametrize("n_missing", [0, 1])
+def test_first_and_last_are_exact_on_probabilistic_beliefs(method, expected, n_missing):
+    """The chances of the first and last values are not estimated, however many events there are."""
+    missing = [np.nan] * n_missing
+    df = quarter_hourly_beliefs(
+        ["A", "B"],
+        ["2024-12-31"],
+        [0.5, 1],
+        values=[*missing, 10, 20, 30, 40, *missing],
+    )
+    df = df.resample_events(
+        timedelta(hours=2),
+        method=method,
+        keep_only_most_recent_belief=True,
+    )
+    for _, belief in df.groupby(level="source"):
+        assert list(belief["event_value"]) == expected
+        assert list(belief.index.get_level_values("cumulative_probability")) == [0.5, 1]
+
+
+@pytest.mark.parametrize("keep_nan_values", [False, True])
+@pytest.mark.parametrize("resolution", ["PT15M", "P1M"])
+@pytest.mark.parametrize("method", ["mean", "sum", "max"])
+def test_upsampling_does_not_fill_missing_values(method, resolution, keep_nan_values):
+    """A missing value stays missing, rather than taking the value of another source or event."""
+    sensor = Sensor("test", event_resolution=resolution)
+    starts = pd.date_range(
+        "2025-01-01",
+        periods=2,
+        freq="15min" if resolution == "PT15M" else "MS",
+        tz="UTC",
+    )
+    values = {("A", 0): 3, ("B", 0): np.nan, ("A", 1): np.nan, ("B", 1): 6}
+    df = BeliefsDataFrame(
+        [
+            TimedBelief(
+                sensor,
+                BeliefSource(source),
+                event_start=starts[i],
+                belief_time=pd.Timestamp("2024-12-31", tz="UTC"),
+                event_value=value,
+            )
+            for (source, i), value in values.items()
+        ]
+    )
+    df = df.resample_events(
+        "PT5M" if resolution == "PT15M" else "P1D",
+        method=method,
+        keep_only_most_recent_belief=True,
+        keep_nan_values=keep_nan_values,
+    )
+    n_per_event = [3, 3] if resolution == "PT15M" else [31, 28]
+    for (source, i), value in values.items():
+        event_end = starts[i + 1] if i == 0 else None
+        event_starts = df.index.get_level_values("event_start")
+        in_event = event_starts < event_end if event_end else event_starts >= starts[1]
+        names = df.index.get_level_values("source").map(lambda s: s.name)
+        result = df["event_value"][in_event & (names == source)]
+        if np.isnan(value):
+            assert len(result) == (n_per_event[i] if keep_nan_values else 0)
+            assert result.isna().all()
+        else:
+            share = value / n_per_event[i] if method == "sum" else value
+            assert list(result) == approx([share] * n_per_event[i])
+
+
+@pytest.mark.parametrize("n_values", [2, 4])
+@pytest.mark.parametrize("method", ["mean", "sum", "max", "min", "first", "last"])
+def test_downsampling_only_missing_values(method, n_values):
+    """An hour without any value gets one belief per source, without a value (or a sum of 0, like in pandas)."""
+    df = quarter_hourly_beliefs(["A", "B"], ["2024-12-31"], values=[np.nan] * n_values)
+    df = df.resample_events(
+        timedelta(hours=1), method=method, keep_only_most_recent_belief=True
+    )
+    expected = 0 if method == "sum" else np.nan
+    assert list(df["event_value"]) == approx([expected] * 2, nan_ok=True)
+
+
+@pytest.mark.parametrize(
     "method, monthly, daily",
     [
         ("sum", 31 * 2, 2 / 31),
