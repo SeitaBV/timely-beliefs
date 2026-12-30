@@ -2303,8 +2303,8 @@ class BeliefsDataFrame(pd.DataFrame):
                                  it is the duration between events after resampling: the event frequency).
         :param distribution: Type of probability distribution to assume when taking the mean over probabilistic values.
                              Supported distributions are 'discrete', 'normal' and 'uniform'.
-        :param keep_only_most_recent_belief: If True, assign the most recent belief time to each event after resampling.
-                                             Only applies in case of multiple beliefs per event.
+        :param keep_only_most_recent_belief: If True, resample only the most recent (non-NaN) belief about each event by each source,
+                                             and assign the most recent belief time to each event after resampling.
         :param keep_nan_values: If True, place back resampled NaN values. Drops NaN values by default.
         :param boundary_policy: When upsampling to instantaneous events,
                                 take the 'max', 'min' or 'first' value at event boundaries.
@@ -2355,6 +2355,13 @@ class BeliefsDataFrame(pd.DataFrame):
         if from_resolution == event_resolution:
             return df
         downsampling = event_resolution > from_resolution
+
+        # Drop older beliefs before they can be combined with the most recent ones
+        df = (
+            belief_utils.select_most_recent_belief(df, keep_nan_events=True)
+            if keep_only_most_recent_belief
+            else df
+        )
 
         belief_timing_col = (
             "belief_time" if "belief_time" in df.index.names else "belief_horizon"
