@@ -347,3 +347,22 @@ def test_initialize_index_steps_by_calendar_days_across_dst():
         resolution=NominalDuration(days=1),
     )
     assert [(t.day, t.hour) for t in index] == [(24, 0), (25, 0), (26, 0), (27, 0)]
+
+
+@pytest.mark.parametrize(
+    "timing_property, level, missing_levels",
+    [
+        ("event_starts", "event_start", "'event_start' or 'event_end'"),
+        ("event_ends", "event_start", "'event_start' or 'event_end'"),
+        ("belief_times", "belief_time", "'belief_horizon' or 'belief_time'"),
+        ("belief_horizons", "belief_time", "'belief_horizon' or 'belief_time'"),
+    ],
+)
+def test_timing_properties_without_timing_level(timing_property, level, missing_levels):
+    """Check that a missing timing level is reported, rather than causing infinite recursion.
+
+    See https://github.com/SeitaBV/timely-beliefs/issues/169
+    """
+    df = get_example_df().droplevel(level)
+    with pytest.raises(ValueError, match=f"Missing level {missing_levels} in index."):
+        getattr(df, timing_property)
