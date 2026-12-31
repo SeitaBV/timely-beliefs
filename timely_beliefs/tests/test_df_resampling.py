@@ -1446,11 +1446,14 @@ def test_downsampling_on_the_clock_of_the_sensor(source_names):
 
 
 def test_downsampling_a_day_without_midnight():
-    """In Cairo, the clock moved from 00:00 to 01:00 on this day."""
-    starts = pd.date_range("2025-04-24 22:00", periods=5, freq="1h", tz="Africa/Cairo")
+    """In Cairo, the clock moved from 00:00 to 01:00 on April 30th, 2010.
+
+    The date is old on purpose: the lowest supported pytz doesn't know that Egypt has changed its clocks again since 2023.
+    """
+    starts = pd.date_range("2010-04-29 22:00", periods=5, freq="1h", tz="Africa/Cairo")
     df = beliefs_at(starts, resolution=timedelta(hours=1), timezone="Africa/Cairo")
     result = df.resample_events(timedelta(days=1), origin="clock")
-    assert local_times(result) == ["24 00:00 +0200", "25 01:00 +0300"]
+    assert local_times(result) == ["29 00:00 +0200", "30 01:00 +0300"]
 
 
 def test_downsampling_on_the_clock_over_a_gap():
