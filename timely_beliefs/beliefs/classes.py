@@ -2253,6 +2253,7 @@ class BeliefsDataFrame(pd.DataFrame):
         keep_nan_values: bool = False,
         boundary_policy: str = "first",
         method: belief_utils.ResamplingMethod = "mean",
+        origin: belief_utils.ResamplingOrigin | None = None,
     ) -> "BeliefsDataFrame":
         """Aggregate over multiple events (downsample) or split events into multiple sub-events (upsample).
 
@@ -2269,11 +2270,10 @@ class BeliefsDataFrame(pd.DataFrame):
                   - 'ffill' (upsampling) for all others
           todo: allow to derive a default from a sensor attribute
         - different event resolutions (e.g. instantaneous recordings vs. hourly averages)
-          note: this function only supports few less complex cases of resampling instantaneous sensors
+          note: for instantaneous sensors, this function only supports keeping the values at the start of each resampled event
         - daylight savings time (DST) transitions
-          note: this function resamples such that events coincide with midnight in both DST and non-DST
-          note: only tested for instantaneous sensors
-          todo: streamline how DST transitions are handled for instantaneous and non-instantaneous sensors
+          note: for instantaneous sensors, this function resamples such that events coincide with midnight in both DST and non-DST
+          note: for other sensors, use origin="clock" to do the same
         - combining beliefs with different belief times
           note: for BeliefsDataFrames with multiple belief times per event, consider keep_only_most_recent_belief=True for a significant speed boost
         - combining beliefs from different sources
@@ -2284,7 +2284,7 @@ class BeliefsDataFrame(pd.DataFrame):
         Quite a few cases have been implemented in detail already, such as:
         - a quite general (but slow) implementation for sensors recording average flows.
         - a much faster implementation for some less complex cases
-        - a separate implementation for less complex BeliefsDataFrames with instantaneous recordings,
+        - a separate implementation for BeliefsDataFrames with instantaneous recordings,
           which is robust against DST transitions.
 
         If you encounter a case that is not supported yet, we invite you to open a GitHub ticket and describe your case.
@@ -2316,7 +2316,19 @@ class BeliefsDataFrame(pd.DataFrame):
                        When upsampling, 'sum' splits each value evenly, and all others repeat it.
                        For instantaneous sensors, only the default is supported,
                        which keeps the values at the start of each resampled event.
+        :param origin: Where new events start when downsampling:
+                       - 'clock': at whole multiples of the resolution on the clock of the sensor (hours at 1:00, 2:00, etc.),
+                         even if the first of them is only partly recorded. New events then start at the same times
+                         for any part of the data. Next to a clock change, events of several hours can overlap.
+                         Multiples are counted from local midnight, so events of 2 hours start at even hours.
+                         Pandas has no such origin: its 'start_day' and 'epoch' count in absolute time, also across clock changes.
+                       - 'start': with the first recorded event, counting on from there in absolute time (like 'start' in Pandas).
+                       By default, new events start with the first recorded one if all beliefs are from one source, not probabilistic,
+                       and formed at the same time (or only the most recent ones are kept). Otherwise, they start on the clock.
+                       Makes no difference for resolutions with calendar units, which follow the calendar,
+                       nor for instantaneous sensors, which always keep the values on the clock.
         """
+        belief_utils.validate_resampling_origin(origin)
         event_resolution = tb_utils.parse_resolution(event_resolution)
         if event_resolution == self.event_resolution:
             return self
@@ -2329,9 +2341,11 @@ class BeliefsDataFrame(pd.DataFrame):
         # Resample instantaneous sensors
         # The event resolution stays zero, but the event frequency is updated
         if df.event_resolution == timedelta(0):
-            if df.lineage.number_of_events != len(df) or method != "mean":
+            if method != "mean":
                 raise NotImplementedError("Please file a GitHub ticket.")
-            return belief_utils.resample_instantaneous_events(df, event_resolution)
+            return belief_utils.resample_instantaneous_beliefs(
+                df, event_resolution, keep_only_most_recent_belief
+            )
 
         # Belief horizons are relative to when events end, which changes with their resolution, but belief times stay as they are
         if "belief_horizon" in df.index.names:
@@ -2344,6 +2358,7 @@ class BeliefsDataFrame(pd.DataFrame):
                     keep_nan_values=keep_nan_values,
                     boundary_policy=boundary_policy,
                     method=method,
+                    origin=origin,
                 )
                 .convert_index_from_belief_time_to_horizon()
             )
@@ -2360,6 +2375,7 @@ class BeliefsDataFrame(pd.DataFrame):
                     keep_nan_values=keep_nan_values,
                     boundary_policy=boundary_policy,
                     method=method,
+                    origin=origin,
                 )
                 .convert_timezone_of_event_timing_index(event_timezone)
             )
@@ -2405,7 +2421,7 @@ class BeliefsDataFrame(pd.DataFrame):
                     "cumulative_probability": "mean",  # we just have one point on each CDF
                 }
                 df = downsample_beliefs_data_frame(
-                    df, event_resolution, column_functions
+                    df, event_resolution, column_functions, origin=origin or "start"
                 )
             else:
                 # upsample
@@ -2437,6 +2453,7 @@ class BeliefsDataFrame(pd.DataFrame):
                 keep_only_most_recent_belief=keep_only_most_recent_belief,
                 method=method,
                 keep_nan_values=keep_nan_values,
+                origin=origin or "clock",
             ).sort_index()
 
             # Update metadata with new resolution
@@ -3073,7 +3090,10 @@ def assign_sensor_and_event_resolution(df, sensor, event_resolution):
 
 
 def downsample_beliefs_data_frame(
-    df: BeliefsDataFrame, event_resolution: timedelta, col_att_dict: dict[str, str]
+    df: BeliefsDataFrame,
+    event_resolution: timedelta,
+    col_att_dict: dict[str, str],
+    origin: belief_utils.ResamplingOrigin = "start",
 ) -> BeliefsDataFrame:
     """Because df.resample().agg() doesn't behave nicely for subclassed DataFrames,
     we aggregate each index level and column separately against the resampled event_start level,
@@ -3093,15 +3113,24 @@ def downsample_beliefs_data_frame(
             df.index.get_level_values(event_timing_col),
             getattr(df, "event_resolution", None),
         )
-    df = df.reset_index(level=levels_to_reset)
     # Calendar days, months and years start with the calendar, instead of with the data
     is_nominal = isinstance(event_resolution, NominalDuration)
-    origin = {} if is_nominal else {"origin": "start"}
+    bins = None
+    if origin == "clock" and not is_nominal:
+        df = df.sort_index()
+        bins = tb_utils.floor_event_starts(
+            df.event_starts, event_resolution, timezone=df._calendar_timezone
+        ).rename("event_start")
+    df = df.reset_index(level=levels_to_reset)
 
     def aggregate(column: pd.DataFrame, att: str, **kwargs) -> pd.DataFrame:
-        resampler = column.resample(
-            tb_utils.resolution_to_bins(event_resolution), **origin
-        )
+        if bins is not None:
+            resampler = column.groupby(bins)
+        else:
+            resampler = column.resample(
+                tb_utils.resolution_to_bins(event_resolution),
+                **({} if is_nominal else {"origin": "start"}),
+            )
         return getattr(resampler, att)(**kwargs)
 
     def aggregate_column(col: str, att: str) -> pd.DataFrame:

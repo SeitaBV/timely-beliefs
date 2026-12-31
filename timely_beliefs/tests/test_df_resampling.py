@@ -183,8 +183,8 @@ def test_downsample_twice_upsample_once(df_4323):
         df.index.get_level_values(level="event_start").nunique() == 1
     )  # All events fall within the same day
     assert df.index.get_level_values(level="event_start")[0] == pd.Timestamp(
-        datetime(2000, 1, 3, 9), tz="utc"
-    )
+        datetime(2000, 1, 3), tz="utc"
+    )  # The day starts at midnight, although the data starts at 9 AM
     assert (
         len(df.index) == 6
     )  # 2 sources each having 3 deterministic beliefs about 1 event
@@ -193,7 +193,7 @@ def test_downsample_twice_upsample_once(df_4323):
     ]
     assert len(df.knowledge_times.unique()) == 1
     assert df.knowledge_times.unique()[0] == pd.Timestamp(
-        "2000-01-04 09:00", tzinfo=pytz.utc
+        "2000-01-04 00:00", tzinfo=pytz.utc
     )
 
     df = df.resample_events(timedelta(days=2))
@@ -209,8 +209,8 @@ def test_downsample_twice_upsample_once(df_4323):
     ]
     assert len(df.knowledge_times.unique()) == 1
     assert df.knowledge_times.unique()[0] == pd.Timestamp(
-        "2000-01-05 09:00", tzinfo=pytz.utc
-    )
+        "2000-01-04 00:00", tzinfo=pytz.utc
+    )  # Periods of 2 days are counted from January 1st, 1970, so this one started on January 2nd
 
     df = df.resample_events(timedelta(days=1))
     assert df.event_resolution == timedelta(days=1)
@@ -228,10 +228,10 @@ def test_downsample_twice_upsample_once(df_4323):
     ]
     assert len(df.knowledge_times.unique()) == 2
     assert df.knowledge_times.unique()[0] == pd.Timestamp(
-        "2000-01-04 09:00", tzinfo=pytz.utc
+        "2000-01-03 00:00", tzinfo=pytz.utc
     )
     assert df.knowledge_times.unique()[1] == pd.Timestamp(
-        "2000-01-05 09:00", tzinfo=pytz.utc
+        "2000-01-04 00:00", tzinfo=pytz.utc
     )
 
 
@@ -1217,11 +1217,14 @@ def test_downsampling_single_values_agrees_with_joining_distributions(
         assert list(result.index.get_level_values(level)) == list(
             expected.index.get_level_values(level)
         )
-    if freq == "15min":
-        # Calendar events start with the calendar instead of with the data
-        assert list(result.index.get_level_values("event_start")) == list(
-            expected.index.get_level_values("event_start")
-        )
+    # New events start on the clock or with the calendar, instead of with the data
+    new_starts = {
+        "PT1H": [f"2025-02-01 0{hour}:00" for hour in range(3)],
+        "P3M": ["2025-01-01", "2025-04-01", "2025-07-01"],
+    }[to_resolution]
+    assert list(result.event_starts) == [
+        pd.Timestamp(start, tz="UTC") for start in new_starts for _ in range(2)
+    ]
 
 
 @pytest.mark.parametrize("n_belief_times", [1, 2])
@@ -1276,3 +1279,242 @@ def test_upsampling_beliefs_that_became_unknown(keep_nan_values):
     result = df.resample_events(timedelta(minutes=5), keep_nan_values=keep_nan_values)
     assert len(result) == 3 * (len(df) if keep_nan_values else len(df) - 1)
     assert result["event_value"].isna().sum() == (3 if keep_nan_values else 0)
+
+
+def beliefs_at(
+    event_starts: list[str] | pd.DatetimeIndex,
+    values: list[float] | None = None,
+    source_names: tuple[str, ...] = ("A",),
+    resolution: timedelta = timedelta(minutes=15),
+    timezone: str = "Europe/Amsterdam",
+    belief_times: tuple[str, ...] = ("2020-01-01",),
+) -> BeliefsDataFrame:
+    """Beliefs about events starting at the given local times. By default, their values count up from 0."""
+    if not isinstance(event_starts, pd.DatetimeIndex):
+        event_starts = pd.DatetimeIndex(event_starts, tz=timezone)
+    values = range(len(event_starts)) if values is None else values
+    sensor = Sensor("test", event_resolution=resolution, timezone=timezone)
+    return BeliefsDataFrame(
+        [
+            TimedBelief(
+                sensor,
+                source,
+                event_start=event_start,
+                belief_time=pd.Timestamp(belief_time, tz="UTC"),
+                event_value=value,
+            )
+            for source in [BeliefSource(name) for name in source_names]
+            for belief_time in belief_times
+            for event_start, value in zip(event_starts, values)
+        ]
+    ).sort_index()  # Events in the hour that the clock repeats may be out of order
+
+
+def local_times(df: BeliefsDataFrame) -> list[str]:
+    return [start.strftime("%d %H:%M %z") for start in df.event_starts.unique()]
+
+
+BOTH_TRACKS = pytest.mark.parametrize("source_names", [("A",), ("A", "B")])
+
+
+@BOTH_TRACKS
+@pytest.mark.parametrize(
+    "origin, expected, values",
+    [
+        ("clock", ["01:00", "02:00", "03:00"], [0.5, 3.5, 6.5]),
+        ("start", ["01:30", "02:30"], [1.5, 5.5]),
+    ],
+)
+def test_downsampling_starts_on_the_clock_or_with_the_data(
+    source_names, origin, expected, values
+):
+    starts = pd.date_range(
+        "2025-01-01 01:30", periods=8, freq="15min", tz="Europe/Amsterdam"
+    )
+    df = beliefs_at(starts, source_names=source_names)
+    # The order of the rows does not matter
+    for frame in (df, df.iloc[::-1]):
+        result = frame.resample_events(timedelta(hours=1), origin=origin)
+        assert local_times(result) == [f"01 {start} +0100" for start in expected]
+        assert (
+            list(result.xs(result.sources[0], level="source")["event_value"]) == values
+        )
+
+
+@BOTH_TRACKS
+@pytest.mark.parametrize("method, values", [("first", [0, 2]), ("last", [1, 5])])
+def test_downsampling_on_the_clock_takes_first_and_last_by_time(
+    source_names, method, values
+):
+    starts = pd.date_range(
+        "2025-01-01 01:30", periods=6, freq="15min", tz="Europe/Amsterdam"
+    )
+    df = beliefs_at(starts, source_names=source_names).iloc[::-1]
+    result = df.resample_events(timedelta(hours=1), origin="clock", method=method)
+    result = result.xs(result.sources[0], level="source")
+    assert list(result["event_value"]) == values
+
+
+@BOTH_TRACKS
+@pytest.mark.parametrize("origin", ["clock", "start"])
+def test_downsampling_an_event_whose_first_value_is_missing(source_names, origin):
+    """The event starts when it starts, not with its first value (see GH issue 295)."""
+    starts = [f"2025-01-01 10:{minute}" for minute in ("00", "15", "30", "45")]
+    df = beliefs_at(starts, [np.nan, 3, 1, 4], source_names)
+    result = df.resample_events(timedelta(hours=1), origin=origin, method="sum")
+    assert local_times(result) == ["01 10:00 +0100"]
+    assert list(result["event_value"]) == [8] * len(source_names)
+
+
+def test_downsampling_probabilistic_beliefs_whose_first_event_is_missing():
+    """Joining distributions starts events on the clock, too."""
+    df = probabilistic_beliefs_with_one_belief_time()  # from midnight, for 2 hours
+    df = df[df.event_starts.hour == 1].resample_events(timedelta(hours=2))
+    assert list(df.event_starts.unique()) == [pd.Timestamp("2025-01-01", tz="UTC")]
+
+
+@BOTH_TRACKS
+@pytest.mark.parametrize(
+    "day, hours, expected",
+    [
+        # At 02:00, the clock moves to 03:00
+        (
+            "2025-03-30",
+            2,
+            {"00:00 +0100": 4, "01:00 +0100": 2, "04:00 +0200": 4, "06:00 +0200": 4},
+        ),
+        # At 03:00, the clock moves back to 02:00
+        (
+            "2025-10-26",
+            2,
+            {"00:00 +0200": 4, "02:00 +0200": 2, "02:00 +0100": 4, "04:00 +0100": 4},
+        ),
+        (
+            "2025-10-26",
+            1,
+            {"00:00 +0200": 2, "01:00 +0200": 2, "02:00 +0200": 2, "02:00 +0100": 2},
+        ),
+        # Days start at midnight, however long they last
+        ("2025-03-30", 24, {"00:00 +0100": 46}),
+        ("2025-10-26", 24, {"00:00 +0200": 50}),
+    ],
+)
+def test_downsampling_on_the_clock_when_it_changes(source_names, day, hours, expected):
+    """Each value counts once, and new events after the clock change start on the clock again."""
+    starts = pd.date_range(day, periods=60, freq="30min", tz="Europe/Amsterdam")
+    df = beliefs_at(starts, [1] * 60, source_names, timedelta(minutes=30))
+    result = df.resample_events(timedelta(hours=hours), origin="clock", method="sum")
+    result = result.xs(result.sources[0], level="source")
+    assert result["event_value"].sum() == 60
+    result = result.iloc[: len(expected)]
+    times = [start.strftime("%H:%M %z") for start in result.event_starts]
+    assert dict(zip(times, result["event_value"])) == expected
+
+
+@BOTH_TRACKS
+@pytest.mark.parametrize("hours", [1, 2, 3, 5, 24, 48])
+@pytest.mark.parametrize("day", ["2025-03-29", "2025-10-25"])
+def test_downsampling_on_the_clock_does_not_depend_on_other_data(
+    source_names, day, hours
+):
+    """Leaving out what came before gives the same new events, except for those cut through."""
+    starts = pd.date_range(day, periods=72, freq="1h", tz="Europe/Amsterdam")
+    df = beliefs_at(starts, source_names=source_names, resolution=timedelta(hours=1))
+    all_events = df.resample_events(timedelta(hours=hours), origin="clock")
+    for cut in range(1, 72, 5):
+        some_events = df[df.event_starts >= starts[cut]].resample_events(
+            timedelta(hours=hours), origin="clock"
+        )
+        assert some_events.event_starts.isin(all_events.event_starts).all()
+        whole = some_events[some_events.event_starts >= starts[cut]]
+        pd.testing.assert_frame_equal(
+            whole, all_events[all_events.event_starts.isin(whole.event_starts)]
+        )
+
+
+@BOTH_TRACKS
+def test_downsampling_on_the_clock_of_the_sensor(source_names):
+    """New events follow the timezone of the sensor, also if the event starts are in another one."""
+    starts = pd.date_range(
+        "2025-01-01 10:15", periods=6, freq="15min", tz="Asia/Kolkata"
+    )
+    df = beliefs_at(starts, source_names=source_names, timezone="Asia/Kolkata")
+    result = df.convert_timezone_of_event_timing_index("UTC").resample_events(
+        timedelta(hours=1), origin="clock"
+    )
+    assert local_times(result) == ["01 04:30 +0000", "01 05:30 +0000"]
+
+
+def test_downsampling_a_day_without_midnight():
+    """In Cairo, the clock moved from 00:00 to 01:00 on April 30th, 2010.
+
+    The date is old on purpose: the lowest supported pytz doesn't know that Egypt has changed its clocks again since 2023.
+    """
+    starts = pd.date_range("2010-04-29 22:00", periods=5, freq="1h", tz="Africa/Cairo")
+    df = beliefs_at(starts, resolution=timedelta(hours=1), timezone="Africa/Cairo")
+    result = df.resample_events(timedelta(days=1), origin="clock")
+    assert local_times(result) == ["29 00:00 +0200", "30 01:00 +0300"]
+
+
+def test_downsampling_on_the_clock_over_a_gap():
+    """Hours without any beliefs are left out."""
+    df = beliefs_at(["2025-01-01 01:30", "2025-01-01 05:30"])
+    result = df.resample_events(timedelta(hours=1), origin="clock")
+    assert local_times(result) == ["01 01:00 +0100", "01 05:00 +0100"]
+    assert result.sensor == df.sensor
+    assert result.event_resolution == timedelta(hours=1)
+
+
+def test_downsampling_with_an_unknown_origin():
+    with pytest.raises(ValueError, match="Unknown origin 'epoch'"):
+        beliefs_at(["2025-01-01"]).resample_events(timedelta(hours=1), origin="epoch")
+
+
+@pytest.mark.parametrize(
+    "resolution, expected",
+    [
+        (timedelta(hours=1), ["10:00", "12:00"]),
+        (timedelta(hours=2), ["10:00", "12:00"]),
+        ("P1D", []),
+    ],
+)
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(source_names=("A", "B")),
+        dict(belief_times=("2020-01-01", "2020-01-02")),
+        dict(source_names=("A", "B"), belief_times=("2020-01-01", "2020-01-02")),
+    ],
+)
+def test_resampling_instantaneous_readings_with_several_beliefs(
+    resolution, expected, kwargs
+):
+    """Each source and belief time gives the same as when resampled by itself."""
+    starts = pd.date_range(
+        "2025-01-01 09:45", periods=12, freq="15min", tz="Europe/Amsterdam"
+    )
+    values = [*range(5), np.nan, *range(6, 12)]  # the value at 11:00 is missing
+    df = beliefs_at(starts, values, resolution=timedelta(0), **kwargs)
+    result = df.resample_events(resolution)
+    assert local_times(result) == [f"01 {time} +0100" for time in expected]
+    assert result.event_resolution == timedelta(0)
+    assert result.sensor == df.sensor
+    for (source, belief_time), beliefs in df.groupby(level=["source", "belief_time"]):
+        alone = beliefs.resample_events(resolution)
+        in_result = result[
+            (result.sources == source) & (result.belief_times == belief_time)
+        ]
+        assert list(in_result["event_value"]) == list(alone["event_value"])
+        assert list(in_result.event_starts) == list(alone.event_starts)
+
+
+def test_resampling_only_the_most_recent_instantaneous_readings():
+    df = beliefs_at(
+        ["2025-01-01 10:00", "2025-01-01 10:15"],
+        resolution=timedelta(0),
+        source_names=("A", "B"),
+        belief_times=("2020-01-01", "2020-01-02"),
+    )
+    result = df.resample_events(timedelta(hours=1), keep_only_most_recent_belief=True)
+    assert len(result) == 2  # one per source
+    assert set(result.belief_times) == {pd.Timestamp("2020-01-02", tz="UTC")}

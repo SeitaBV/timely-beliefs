@@ -29,6 +29,16 @@ TimedeltaLike = Union[timedelta, str, pd.Timedelta]
 # How to aggregate the values of events when downsampling (see BeliefsDataFrame.resample_events)
 ResamplingMethod = Literal["mean", "sum", "max", "min", "first", "last"]
 RESAMPLING_METHODS = get_args(ResamplingMethod)
+# Where new events start when downsampling (see BeliefsDataFrame.resample_events)
+ResamplingOrigin = Literal["start", "clock"]
+RESAMPLING_ORIGINS = get_args(ResamplingOrigin)
+
+
+def validate_resampling_origin(origin: str | None):
+    if origin is not None and origin not in RESAMPLING_ORIGINS:
+        raise ValueError(
+            f"Unknown origin '{origin}'. Use one of {RESAMPLING_ORIGINS}, or None for the default."
+        )
 
 
 def select_most_recent_belief(
@@ -375,11 +385,31 @@ def beliefs_wide_to_long(
     return df_long
 
 
+def get_event_bins(
+    event_starts: pd.DatetimeIndex,
+    resolution: timedelta | NominalDuration,
+    origin: datetime | None,
+    timezone: str | None,
+) -> pd.DatetimeIndex | pd.Grouper:
+    """Get what to group a frame with event starts in its index by, to combine its events into longer ones.
+
+    See floor_event_starts for the origin. Calendar units always follow the calendar.
+    """
+    if isinstance(resolution, NominalDuration):
+        return pd.Grouper(
+            freq=tb_utils.resolution_to_bins(resolution), level="event_start"
+        )
+    return tb_utils.floor_event_starts(
+        event_starts, resolution, origin, timezone
+    ).rename("event_start")
+
+
 def downsample_deterministic_beliefs(
     df: "classes.BeliefsDataFrame",
     output_resolution: timedelta | NominalDuration,
     input_resolution: timedelta | NominalDuration,
     method: str = "mean",
+    origin: datetime | None = None,
 ) -> "classes.BeliefsDataFrame":
     """Aggregate the values of sequential events per belief time and source, given that each belief is a single value.
 
@@ -390,27 +420,28 @@ def downsample_deterministic_beliefs(
     source_codes, _ = pd.factorize(df.index.get_level_values("source").to_numpy())
     beliefs = pd.DataFrame(
         {
-            "event_start": df.index.get_level_values("event_start"),
             "belief_time": df.index.get_level_values("belief_time"),
             "source": source_codes,
             "value": df["event_value"].to_numpy(dtype=float),
             "row": np.arange(len(df)),
-        }
-    ).sort_values("event_start", kind="stable")
+        },
+        index=df.event_starts.rename("event_start"),
+    ).sort_index(kind="stable")
 
     weights = None
     if method == "mean":
-        weights = tb_utils.get_mean_weights(
-            pd.DatetimeIndex(beliefs["event_start"]), input_resolution
-        )
+        weights = tb_utils.get_mean_weights(beliefs.index, input_resolution)
     if weights is not None:
         beliefs["value"] *= weights
         beliefs["weight"] = np.where(beliefs["value"].isna(), np.nan, weights)
 
     bins = beliefs.groupby(
         [
-            pd.Grouper(
-                key="event_start", freq=tb_utils.resolution_to_bins(output_resolution)
+            get_event_bins(
+                beliefs.index,
+                output_resolution,
+                origin,
+                df._calendar_timezone,
             ),
             "belief_time",
             "source",
@@ -426,14 +457,10 @@ def downsample_deterministic_beliefs(
 
     # The first belief in each bin represents the bin
     joined = df.iloc[bins["row"].first().to_numpy()].copy()
-    if isinstance(output_resolution, NominalDuration):
-        # Start the event with its calendar day or month, also if the data starts later
-        event_starts = values.index.get_level_values("event_start")
-    else:
-        event_starts = joined.index.get_level_values("event_start")
     joined.index = pd.MultiIndex.from_arrays(
         [
-            event_starts,
+            # Start each event with its bin, also if the data starts later
+            values.index.get_level_values(0),
             joined.index.get_level_values("belief_time"),
             joined.index.get_level_values("source"),
             np.ones(len(joined)),
@@ -450,6 +477,7 @@ def join_beliefs(
     input_resolution: timedelta,
     distribution: str | None = None,
     method: str = "mean",
+    origin: datetime | None = None,
 ) -> "classes.BeliefsDataFrame":
     """
     Determine the joint belief about the time-aggregated event.
@@ -483,7 +511,7 @@ def join_beliefs(
         ):
             # Each belief is a single value, so there are no distributions to join
             return downsample_deterministic_beliefs(
-                df, output_resolution, input_resolution, method=method
+                df, output_resolution, input_resolution, method=method, origin=origin
             )
 
         def join_bin(x: "classes.BeliefsDataFrame") -> "classes.BeliefsDataFrame":
@@ -494,16 +522,14 @@ def join_beliefs(
                 distribution=distribution,
                 method=method,
             )
-            if to_nominal:
-                # Start the event with its calendar day or month, also if the data starts later
-                joined.index = joined.index.set_levels([x.name[0]], level="event_start")
+            # Start the event with its bin, also if the data starts later
+            joined.index = joined.index.set_levels([x.name[0]], level="event_start")
             return joined
 
         df = df.groupby(
             [
-                pd.Grouper(
-                    freq=tb_utils.resolution_to_bins(output_resolution),
-                    level="event_start",
+                get_event_bins(
+                    df.event_starts, output_resolution, origin, df._calendar_timezone
                 ),
                 "belief_time",
                 "source",
@@ -600,14 +626,19 @@ def resample_event_start(
     keep_only_most_recent_belief: bool = False,
     method: str = "mean",
     keep_nan_values: bool = False,
+    origin: ResamplingOrigin = "clock",
 ) -> "classes.BeliefsDataFrame":
     """For a unique source. Also assumes belief_time is one of the index levels.
 
     :param keep_nan_values: If False, drop NaN values when upsampling.
+    :param origin: Where new events start when downsampling (see BeliefsDataFrame.resample_events).
     """
 
     if input_resolution == output_resolution:
         return df
+
+    # Look up the first event before leaving out missing values
+    first_event_start = df.event_starts.min() if origin == "start" else None
 
     # Determine unique set of belief times, sorted from past to present
     unique_belief_times = np.sort(df.index.get_level_values("belief_time").unique())
@@ -638,6 +669,7 @@ def resample_event_start(
         input_resolution,
         distribution=distribution,
         method=method,
+        origin=first_event_start,
     )
     if output_resolution < input_resolution and not keep_nan_values:
         df = df.dropna()
@@ -1523,6 +1555,29 @@ def resample_instantaneous_events(
     if dropna:
         return resampled_df.dropna()
     return resampled_df
+
+
+def resample_instantaneous_beliefs(
+    df: "classes.BeliefsDataFrame",
+    resolution: timedelta | NominalDuration,
+    keep_only_most_recent_belief: bool = False,
+) -> "classes.BeliefsDataFrame":
+    """Resample instantaneous events by keeping the values at the start of each resampled event.
+
+    Unlike resample_instantaneous_events, this supports several beliefs per event (by several sources, at several times or probabilistic),
+    by keeping all beliefs about the events that resample_instantaneous_events would keep.
+    """
+    if df.lineage.number_of_events == len(df):
+        return resample_instantaneous_events(df, resolution)
+    if keep_only_most_recent_belief:
+        df = select_most_recent_belief(df)
+    events = pd.DataFrame(
+        {"event_value": 0.0},
+        index=df.event_starts.unique().sort_values().rename("event_start"),
+    )
+    events.sensor = df.sensor
+    kept = resample_instantaneous_events(events, resolution).index
+    return df[df.event_starts.isin(kept)].dropna().sort_index()
 
 
 def meta_repr(
