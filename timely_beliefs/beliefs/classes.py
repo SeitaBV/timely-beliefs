@@ -2320,7 +2320,9 @@ class BeliefsDataFrame(pd.DataFrame):
                        - 'clock': at whole multiples of the resolution on the clock of the sensor (hours at 1:00, 2:00, etc.),
                          even if the first of them is only partly recorded. New events then start at the same times
                          for any part of the data. Next to a clock change, events of several hours can overlap.
-                       - 'start': with the first recorded event, counting on from there in absolute time.
+                         Multiples are counted from local midnight, so events of 2 hours start at even hours.
+                         Pandas has no such origin: its 'start_day' and 'epoch' count in absolute time, also across clock changes.
+                       - 'start': with the first recorded event, counting on from there in absolute time (like 'start' in Pandas).
                        By default, new events start with the first recorded one if all beliefs are from one source, not probabilistic,
                        and formed at the same time (or only the most recent ones are kept). Otherwise, they start on the clock.
                        Makes no difference for resolutions with calendar units, which follow the calendar,

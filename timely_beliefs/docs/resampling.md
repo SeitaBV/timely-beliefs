@@ -102,6 +102,8 @@ Otherwise, they start on the clock, as in the example above.
 Some details:
 
 - Calendar units, such as `"P1D"` and `"P1M"`, always follow the calendar.
+- `"clock"` counts from local midnight, so events of 2 hours start at even hours. Starting them at 1:00, 3:00 and so on is not supported.
+- `"start"` means the same as in Pandas. `"clock"` has no equivalent there: `"start_day"` and `"epoch"` count in absolute time, so events of 2 hours or more can be an hour off after a clock change.
 - On the clock, resolutions that don't fit in a day are counted from January 1st, 1970. For example, 7 times 24 hours starts on a Thursday.
 - If the clock changes, events of 2 hours or more don't fit in that day a whole number of times.
   With `"clock"`, two of the new events then overlap, but each value still counts only once, in an event that it falls within.
