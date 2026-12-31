@@ -59,7 +59,7 @@ Downsample to events with a resolution of 2 hours:
     >>> df2h.sort_index(level=["belief_time", "source"]).head(15)
                                                                                          event_value
     event_start               belief_time               source   cumulative_probability
-    2000-01-03 09:00:00+00:00 2000-01-01 00:00:00+00:00 Source A 0.158700                       90.0
+    2000-01-03 08:00:00+00:00 2000-01-01 00:00:00+00:00 Source A 0.158700                       90.0
                                                                  0.500000                      100.0
                                                                  1.000000                      110.0
     2000-01-03 10:00:00+00:00 2000-01-01 00:00:00+00:00 Source A 0.025186                      225.0
@@ -81,6 +81,33 @@ Downsample to events with a resolution of 2 hours:
 Notice the time-aggregation of probabilistic beliefs about the two events between 10 AM and noon.
 Three possible outcomes for both events led to nine possible worlds, because downsampling assumes by default that the values indicate discrete possible outcomes.
 
+### Where new events start
+
+New events start on the clock of the sensor or with the first recorded event.
+Use `origin` to choose:
+
+    >>> df.resample_events(timedelta(hours=2), origin="clock")
+
+| `origin` | New events start | Quarter-hourly values from 1:30 on give hours from |
+|---|---|---|
+| `"clock"` | at whole multiples of the resolution on the clock | 1:00, 2:00, 3:00, ... (the first one is only partly recorded) |
+| `"start"` | with the first recorded event, counting on in absolute time | 1:30, 2:30, 3:30, ... |
+
+With `"clock"`, new events start at the same times for any part of the data, so you can resample one part after the other.
+
+By default, new events start with the first recorded one if all beliefs come from one source, are not probabilistic,
+and were formed at the same time (or if you pass `keep_only_most_recent_belief=True`).
+Otherwise, they start on the clock, as in the example above.
+
+Some details:
+
+- Calendar units, such as `"P1D"` and `"P1M"`, always follow the calendar.
+- On the clock, resolutions that don't fit in a day are counted from January 1st, 1970. For example, 7 times 24 hours starts on a Thursday.
+- If the clock changes, events of 2 hours or more don't fit in that day a whole number of times.
+  With `"clock"`, two of the new events then overlap, but each value still counts only once, in an event that it falls within.
+  For example, when the clock moves from 2:00 to 3:00 in spring, the value from 3:00 to 4:00 gives an event of 2 hours that starts at 1:00.
+- Resolutions of whole days start at midnight, so on a day when the clock changes, `timedelta(hours=24)` combines the values of 23 or 25 hours.
+
 ## Resampling methods
 
 By default, downsampling takes the mean, which suits values such as power and prices.
@@ -98,4 +125,4 @@ Use `method` to aggregate in another way, for example for the energy used in eac
 Missing values are ignored, so `"first"` takes the first value there is.
 Probabilistic beliefs are combined in the same way as for the mean, assuming the events are independent.
 With more than 3 events in one, the probabilities are estimated from random draws, except for `"first"` and `"last"`, which are exact.
-Instantaneous sensors only support the default, which keeps the values at the start of each resampled event.
+Instantaneous sensors only support the default, which keeps the values at the start of each resampled event, for each source and belief time.

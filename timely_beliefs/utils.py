@@ -242,6 +242,42 @@ def resolution_to_bins(
     return resolution_to_offset(resolution)
 
 
+def floor_event_starts(
+    event_starts: pd.DatetimeIndex,
+    resolution: timedelta,
+    origin: datetime | None = None,
+    timezone=None,
+) -> pd.DatetimeIndex:
+    """Get the start of the longer event that each event belongs to.
+
+    :param event_starts:    timezone-aware event starts
+    :param resolution:      absolute duration of the longer events (calendar units have their own bins, see resolution_to_bins)
+    :param origin:          start of one of the longer events, to count the others from in absolute time.
+                            By default, count from midnight on January 1st, 1970, on the clock of the timezone,
+                            so where they start does not depend on what other events there are.
+                            Next to a clock change, each event then keeps to the UTC offset at its own start,
+                            so it always falls within the longer event, but two longer events can overlap.
+                            Longer events of whole days start at local midnight.
+    :param timezone:        the timezone of that clock (defaults to that of the event starts)
+    :returns:               the start of the longer event, for each event, in the timezone of the event starts
+    """
+    if origin is not None:
+        return origin + (event_starts - origin) // resolution * pd.Timedelta(resolution)
+    local = event_starts if timezone is None else event_starts.tz_convert(timezone)
+    wall_clock = local.tz_localize(None)
+    floored = wall_clock.floor(resolution)
+    if resolution % timedelta(days=1) == timedelta(0):
+        # A day starts at the first of two midnights, or right after the clock change if that skips midnight
+        starts = floored.tz_localize(
+            local.tz,
+            ambiguous=np.ones(len(local), dtype=bool),
+            nonexistent="shift_forward",
+        )
+    else:
+        starts = local - (wall_clock - floored)
+    return starts.tz_convert(event_starts.tz)
+
+
 def add_resolution(start, resolution: timedelta | NominalDuration, timezone=None):
     """Get the end of the event(s) with the given start(s).
 
