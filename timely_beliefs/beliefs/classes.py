@@ -1918,40 +1918,52 @@ class BeliefsDataFrame(pd.DataFrame):
     def belief_times(self) -> pd.DatetimeIndex:
         if "belief_time" in self.index.names:
             return self.index.get_level_values("belief_time")
-        else:
+        elif "belief_horizon" in self.index.names:
             return (self.knowledge_times - self.belief_horizons).rename("belief_time")
+        else:
+            raise ValueError(
+                "Missing level 'belief_horizon' or 'belief_time' in index."
+            )
 
     @property
     def belief_horizons(self) -> pd.TimedeltaIndex:
         if "belief_horizon" in self.index.names:
             return self.index.get_level_values("belief_horizon")
-        else:
+        elif "belief_time" in self.index.names:
             return (
                 pd.DatetimeIndex(self.knowledge_times).tz_convert("UTC")
                 - pd.DatetimeIndex(self.belief_times).tz_convert("UTC")
             ).rename("belief_horizon")
+        else:
+            raise ValueError(
+                "Missing level 'belief_horizon' or 'belief_time' in index."
+            )
 
     @property
     def event_starts(self) -> pd.DatetimeIndex:
         if "event_start" in self.index.names:
             return pd.DatetimeIndex(self.index.get_level_values("event_start"))
-        else:
+        elif "event_end" in self.index.names:
             return pd.DatetimeIndex(
                 tb_utils.subtract_resolution(
                     self.event_ends, self.event_resolution, self._calendar_timezone
                 )
             )
+        else:
+            raise ValueError("Missing level 'event_start' or 'event_end' in index.")
 
     @property
     def event_ends(self) -> pd.DatetimeIndex:
         if "event_end" in self.index.names:
             return pd.DatetimeIndex(self.index.get_level_values("event_end"))
-        else:
+        elif "event_start" in self.index.names:
             return pd.DatetimeIndex(
                 tb_utils.add_resolution(
                     self.event_starts, self.event_resolution, self._calendar_timezone
                 )
             )
+        else:
+            raise ValueError("Missing level 'event_start' or 'event_end' in index.")
 
     @property
     def _calendar_timezone(self) -> str | None:
