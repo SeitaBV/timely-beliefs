@@ -6,7 +6,7 @@ import logging
 import math
 import operator
 import types
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Callable, Type, Union
@@ -1622,11 +1622,13 @@ class BeliefsDataFrame(pd.DataFrame):
                 )
 
             # Construct data and index from beliefs before calling super class
+            # Sort times in UTC, because Python compares two datetimes with the same ZoneInfo by their wall-clock time,
+            # which doesn't tell apart the hour that the clock repeats
             beliefs = sorted(
                 set(beliefs),
                 key=lambda b: (
-                    b.event_start,
-                    b.belief_time,
+                    b.event_start.astimezone(timezone.utc),
+                    b.belief_time.astimezone(timezone.utc),
                     b.source,
                     b.cumulative_probability,
                 ),
@@ -1776,10 +1778,14 @@ class BeliefsDataFrame(pd.DataFrame):
         return self._replace_multi_index_level("belief_horizon", self.belief_times)
 
     def convert_index_from_event_end_to_start(self) -> "BeliefsDataFrame":
-        return self._replace_multi_index_level("event_end", self.event_starts)
+        return self._replace_multi_index_level(
+            "event_end", self.event_starts.rename("event_start")
+        )
 
     def convert_index_from_event_start_to_end(self) -> "BeliefsDataFrame":
-        return self._replace_multi_index_level("event_start", self.event_ends)
+        return self._replace_multi_index_level(
+            "event_start", self.event_ends.rename("event_end")
+        )
 
     def convert_timezone_of_belief_timing_index(
         self, timezone: str | pytz.timezone
