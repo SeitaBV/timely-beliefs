@@ -1,5 +1,6 @@
 import warnings
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
@@ -330,3 +331,22 @@ def test_categorical_source_column():
     assert type(source_level) is pd.Index
     assert source_level.dtype == object
     assert set(source_level) == set(sources[:2])
+
+
+@pytest.mark.parametrize("level", ["event_start", "belief_time"])
+def test_sort_hour_that_clock_repeats(level: str):
+    """Beliefs are sorted by instant, also for the hour that the clock repeats when it moves back."""
+    sensor = Sensor("sensor", timezone=AMS, event_resolution=timedelta(hours=1))
+    times = pd.date_range("2026-10-25 00:00", periods=6, freq="1h", tz=ZoneInfo(AMS))
+    fixed = {"event_start": times[-1] + timedelta(days=1)}
+    if level == "event_start":
+        fixed = {"belief_time": times[0] - timedelta(days=1)}
+    # Later beliefs have sources that sort first, so the order is wrong if two times count as equal
+    sources = [BeliefSource(name) for name in "FEDCBA"]
+    df = tb.BeliefsDataFrame(
+        [
+            TimedBelief(sensor, source, 1, **fixed, **{level: t})
+            for source, t in zip(sources, times)
+        ]
+    )
+    assert df.index.get_level_values(level).tolist() == times.tolist()

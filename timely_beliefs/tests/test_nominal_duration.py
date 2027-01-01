@@ -680,8 +680,9 @@ def test_event_ends_and_knowledge_times(resolution, start, end, index_tz):
     assert df.belief_horizons[0] == HOUR
     assert df.event_time_window == (start, end)
     by_end = df.convert_index_from_event_start_to_end()
-    by_end.index = by_end.index.rename("event_end", level=0)
+    assert by_end.index.names[0] == "event_end"
     assert by_end.event_starts[0] == start
+    assert by_end.convert_index_from_event_end_to_start().equals(df)
     back = df.convert_index_from_belief_time_to_horizon()
     assert back.index.get_level_values("belief_horizon")[0] == HOUR
     assert back.convert_index_from_belief_horizon_to_time().equals(df)
